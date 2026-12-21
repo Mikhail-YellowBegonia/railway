@@ -63,6 +63,21 @@ class PlanDispatcher:
         self._decouple_actions: list[DecoupleAction] = []
         self._pending_resolved_route: FixedRoute | None = None
 
+    def replace_world(
+        self, network: RailNetwork, *, pois=None, stations=None, passable_fn=None,
+    ) -> None:
+        """Retarget plan resolution and discard transient work from the old world."""
+        self.network = network
+        self.pois = pois
+        self.stations = stations
+        self.passable_fn = passable_fn
+        self.clear_pending_actions()
+
+    def clear_pending_actions(self) -> None:
+        """Discard frame-local actions that must not cross a roster/world swap."""
+        self._decouple_actions.clear()
+        self._pending_resolved_route = None
+
     def take_decouple_actions(self) -> list[DecoupleAction]:
         actions, self._decouple_actions = self._decouple_actions, []
         return actions
@@ -158,7 +173,7 @@ class PlanDispatcher:
                     refreshed = self._pending_resolved_route
                     refreshed_signature = self._route_signature(refreshed, expected_goal)
                     if refreshed_signature != execution.route_signature:
-                        from controller.coupling import head_hook_offset
+                        from model.coupling import head_hook_offset
                         goal_edge_id, goal_t, goal_direction = expected_goal
                         goal_edge_length = self.network.edges[goal_edge_id].length
                         runtime_end_offset = goal_edge_length * (
@@ -181,13 +196,13 @@ class PlanDispatcher:
                         execution.resolved_route = refreshed
                         execution.projected_goal = expected_goal
                         execution.route_signature = refreshed_signature
-            # 普通右键/K 调车允许覆盖计划投影出的运行指令。目标一旦不同，旧令牌
-            # 立即失效；不在行驶中抢回 route，待人工指令结束后再按起点契约判定。
+            # 外部运行状态变化后若目标不一致，旧令牌立即失效；不在行驶中抢回
+            # route，待状态重新满足起点契约后再判定。
             if train.state.goal != execution.projected_goal:
                 self._clear_execution(train)
-                self._report_once(train, "计划被临时行车指令覆盖，等待重新对齐")
+                self._report_once(train, "计划运行状态发生外部变化，等待重新对齐")
                 return
-            # 计划自动驾驶拥有本条指令期间的巡航速度。GUI 的手动巡航值可能仍为
+            # 计划自动驾驶拥有本条指令期间的巡航速度。GUI 的巡航值可能仍为
             # 0，若这里只在首次激活时设速，下一帧会被写回 0 并在目标前停成
             # parked；旧逻辑随后因激活令牌仍有效而永久静默等待。
             if item.command in (PlanCommand.GOTO, PlanCommand.GOTO_COUPLE):
@@ -362,7 +377,7 @@ class PlanDispatcher:
                 if active_route is None:
                     self._report_once(train, "计划错误：当前连挂无法生成动态路径")
                     return
-                from controller.coupling import head_hook_offset
+                from model.coupling import head_hook_offset
                 stop_before = head_hook_offset(train)
                 goal_edge_id, goal_t, goal_direction = goal
                 goal_edge_length = self.network.edges[goal_edge_id].length
@@ -501,7 +516,7 @@ class PlanDispatcher:
             return "temporary", "目标车厢的指定后端当前未暴露", None, None, None, None
         if not target_train.is_parked():
             return "temporary", "连挂目标列车尚未停稳", None, None, None, None
-        from controller.coupling import end_coupler_pos
+        from model.coupling import end_coupler_pos
         _position, edge_id, t = end_coupler_pos(target_train, "tail")
         direction = target_train.current_direction()
         start_edge, start_t, start_direction = train.current_directed_edge_and_t()
@@ -555,7 +570,7 @@ class PlanDispatcher:
         edge_ids = self._selector_edge_ids(item)
         if selector is None or not edge_ids:
             return "temporary", "POI/Station 当前没有可解析的 edge", None, None, None, None
-        from controller.coupling import end_coupler_pos, head_hook_offset
+        from model.coupling import end_coupler_pos, head_hook_offset
         own_ids = {wagon.wagon_id for wagon in train.state.consist.wagons}
         claimed = self._claimed_couplers(trains, exclude_train=train)
         start_edge, start_t, start_direction = train.current_directed_edge_and_t()
@@ -634,7 +649,7 @@ class PlanDispatcher:
         edge = self.network.edges.get(edge_id)
         if edge is None:
             return "permanent", f"连挂 selector edge {edge_id} 不存在", None, None, None, None
-        from controller.coupling import end_coupler_pos, head_hook_offset
+        from model.coupling import end_coupler_pos, head_hook_offset
         candidates: list[tuple[float, str, int, TrainEntity, str, float, FixedRoute]] = []
         own_ids = {wagon.wagon_id for wagon in train.state.consist.wagons}
         claimed = self._claimed_couplers(trains, exclude_train=train)
@@ -735,7 +750,7 @@ class PlanDispatcher:
             return "temporary", "锁定连挂端头已不再暴露", None, None, None, None
         if not target.is_parked():
             return "temporary", "锁定连挂目标列车已开始移动", None, None, None, None
-        from controller.coupling import end_coupler_pos, head_hook_offset
+        from model.coupling import end_coupler_pos, head_hook_offset
         end = "head" if target_end == END_FRONT else "tail"
         _pos, edge_id, t = end_coupler_pos(target, end)
         allowed_edges = self._selector_edge_ids(item)

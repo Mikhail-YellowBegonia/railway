@@ -5,10 +5,9 @@ import os
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
-from controller.game_loop import GameLoop
 from model.occupancy import OccupancyState, trim_occupied_ahead_of_head
 from model.pathfinding import find_path_from_point, head_node, tail_node
-from model.plan import Plan, PlanItem
+from model.plan import FixedRoute, Plan, PlanItem
 from model.plan_dispatch import PlanDispatcher
 from model.rail_network import RailNetwork
 from model.train_entity import TrainEntity, TrainState
@@ -44,15 +43,19 @@ def drive(train):
     return train.kinematics._path_kin.pose_at(train.state.abs_s).position.x
 
 
-# A legacy window's last edge is not the actual head. Manual goto must not
-# reverse a correctly oriented train, and assigning a new future discards only
-# unused window suffixes, preserving both bogie positions and path history.
+# A legacy window's last edge is not the actual head. Plan activation must not
+# reverse a correctly oriented train, and route projection must preserve both
+# bogie positions and path history.
 train = parked()
 assert train.head_directed_edge() == (e0, 1)
 before = train.kinematics.get_all_bogie_poses(train.state.s)[0]
 path, so, eo = find_path_from_point(network, e0, .5, 1, e2, .5, 1)
-loop = GameLoop.__new__(GameLoop)
-loop._apply_route_result(train, path, so, eo, e2, .5, 1)
+driver = train.state.consist.control_winner()
+driver.plan = Plan([PlanItem.goto(
+    (e2, .5, 1), fixed_route=FixedRoute(tuple(path.edges), so, eo),
+)])
+plans = PlanDispatcher(network)
+plans.tick(train, [train])
 assert train.current_direction() == 1
 assert train.state.occupancy.occupied == [(e0, 1)]
 assert train.state.occupancy.route == [(e1, 1), (e2, 1)]
@@ -106,7 +109,12 @@ for goal_edge, goal_t, expected in ((short_edges[5], .5, 137.5), (short_edges[2]
                         short, SimplePhysics())
     path, so, eo = find_path_from_point(short, short_edges[3], .6, -1,
                                        goal_edge, goal_t, 1, allow_reversal=True, consist_length=60)
-    loop._apply_route_result(train, path, so, eo, goal_edge, goal_t, 1)
+    driver = train.state.consist.control_winner()
+    driver.plan = Plan([PlanItem.goto(
+        (goal_edge, goal_t, 1),
+        fixed_route=FixedRoute(tuple(path.edges), so, eo),
+    )])
+    PlanDispatcher(short).tick(train, [train])
     reversals = 0
     for _ in range(60 * 60):
         before = train.kinematics.get_all_bogie_poses(train.state.s)
@@ -143,4 +151,4 @@ assert trimmed.route == future and trimmed.s == state.s and trimmed.occupied_off
 assert state.occupied == lap + lap, "normalization must not mutate the old snapshot"
 boundary = trim_occupied_ahead_of_head(ring, OccupancyState(lap, 0, ring.edges[lap[0][0]].length, []))
 assert boundary.occupied == lap[:2], "node boundary agrees with PathKinematics"
-print("✅ 路线接入契约：历史余量/手动 goto/合法二次折返/跨多边自动折返/环线 occurrence/节点边界")
+print("✅ 路线接入契约：计划路线/历史余量/合法二次折返/跨多边自动折返/环线 occurrence/节点边界")

@@ -8,9 +8,15 @@ os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 
 import pygame
 
+from application.commands import SpawnTrainAtDepot
+from application.game_session import GameSession
+from model.block import BlockManager
+from model.dispatch import TrainDispatcher
 from model.depot import ordered_depot_path
-from model.poi import POIKind, POIMemberKind, POITable
+from model.plan_dispatch import PlanDispatcher
+from model.poi import POIKind, POIMemberKind, POITable, StationTable
 from model.rail_network import RailNetwork
+from model.signal import SignalTable
 from model.train_spawn import spawn_train_at_depot
 from model.vec3 import Vec3
 from model.wagon import Consist, create_simple_car
@@ -81,6 +87,31 @@ try:
 except ValueError as exc:
     assert "编组过长" in str(exc)
 print("✅ 超过 Depot 长度的编组被拒绝")
+
+# Application boundary: availability and creation use the same atomic check.
+signals = SignalTable()
+stations = StationTable()
+blocks = BlockManager()
+session = GameSession(
+    network=net, signals=signals, pois=pois, stations=stations, trains=[],
+    block_manager=blocks, dispatcher=TrainDispatcher(net, signals, blocks),
+    plan_dispatcher=PlanDispatcher(net, pois=pois, stations=stations),
+)
+status = session.depot_status(depot.poi_id)
+assert status.available and status.length_m == path.total_cost
+app_consist = Consist(wagons=[
+    create_simple_car(length=20.0, mass=50.0, P_rated=3000.0, have_control=True),
+])
+spawned = session.dispatch(SpawnTrainAtDepot(depot.poi_id, app_consist, direction=-1))
+assert spawned.ok and spawned.train is session.trains[0]
+assert spawned.train_index == 0 and spawned.train.current_direction() == -1
+blocked = session.dispatch(SpawnTrainAtDepot(depot.poi_id, Consist(wagons=[
+    create_simple_car(length=20.0, mass=50.0, P_rated=3000.0, have_control=True),
+])))
+assert not blocked.ok and "占用" in blocked.message and len(session.trains) == 1
+missing = session.dispatch(SpawnTrainAtDepot("missing", app_consist))
+assert not missing.ok and len(session.trains) == 1
+print("✅ GameSession Depot 命令原子检查可用性、方向和占用，失败不污染 roster")
 
 # Minimal GameLoop integration: click Depot, add a coach, generate, then reject
 # a second generation while the Depot remains occupied.

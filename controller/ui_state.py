@@ -78,11 +78,10 @@ _CONTEXT_HINTS: dict[UIContext, tuple[ActionHint, ...]] = {
     ),
     UIContext.PLAY: (
         ActionHint("play.select", "Left click", "Select/place"),
-        ActionHint("play.issue_order", "Right click", "Issue destination"),
         ActionHint("play.depot_builder", "L/C/R/Enter", "Build train at Depot"),
         ActionHint("plan.edit", "P", "Schedule"), ActionHint("consist.open", "I", "Train info"),
         ActionHint("schedule.open", "O", "Schedule"),
-        ActionHint("train.stop_or_pause", "Space", "Stop/pause"),
+        ActionHint("plan.pause", "Space", "Pause/resume plan"),
     ),
     UIContext.PLAN_EDIT: (
         ActionHint("plan.add_anchor", "左键", "锚点/目标"),

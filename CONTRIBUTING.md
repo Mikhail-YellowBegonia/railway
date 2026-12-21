@@ -16,14 +16,16 @@ that improve the current playable foundation over work aimed only at distant
 roadmap ideas. If a change would significantly alter the simulation model or
 architecture, open a discussion first when practical.
 
-The project roadmap and current design constraints are documented in:
+The current maintenance plan and architecture baseline are documented in:
 
-- [the archived prototype-to-demo roadmap](docs/archive/roadmap-prototype-to-demo.md);
-- [the current roadmap](docs/roadmap_next.md);
-- [the architecture debt register](docs/architecture_debt.md);
-- [the current progress snapshot](docs/progress_snapshot.md);
+- [the maintenance and refactoring plan](docs/maintenance_plan.md);
+- [the current architecture baseline](docs/architecture/current.md);
 - [the UI and interaction specification](docs/ui_ux.md);
 - [the plan-layer roadmap](docs/plan_layer_roadmap.md).
+
+The prototype roadmap, progress snapshot, and architecture debt register are
+historical references. When they disagree with the two current documents above,
+the current documents win.
 
 ## Development setup
 
@@ -72,7 +74,8 @@ please repeat a realistic GUI flow rather than testing only isolated functions.
 - `controller/` — editor state, input routing, plan editing, and game flow;
 - `view/` — rendering and pygame-based screen-space controls;
 - `tests/` — executable regression scripts;
-- `docs/` — specifications, research notes, roadmap, and current status.
+- `docs/` — current specifications, architecture decisions, maintenance plan,
+  and explicitly marked historical references.
 
 Please keep domain behavior in the model or controller layers rather than hiding
 it in rendering code. GUI buttons and keyboard shortcuts should share stable action

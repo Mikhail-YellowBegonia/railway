@@ -16,6 +16,7 @@ split = EdgeSplit(
     old_node_b_id=2,
     first_edge_id=11,
     second_edge_id=12,
+    old_edge_length=100.0,
 )
 
 # ① 正反两个方向都必须保持连续，反向顺序不能错误地仍是 first → second。
@@ -66,5 +67,29 @@ plan.loop_route = split.rewrite_fixed_route(plan.loop_route)
 assert plan.loop_route.edges == ((12, -1), (11, -1))
 assert plans_conflict_with_signal([plan], (12, 1))
 print("✅ ④ 循环接缝参与拓扑改写与 PBS 背面冲突判定")
+
+# ⑤ 首/末边裁剪偏移跨过切点时，必须丢掉被完全裁掉的子边并归一化偏移。
+cropped = FixedRoute(((10, 1),), 60.0, 20.0)
+rewritten_cropped = split.rewrite_fixed_route(cropped)
+assert rewritten_cropped.edges == ((12, 1),)
+assert rewritten_cropped.start_offset == 20.0
+assert rewritten_cropped.end_offset == 20.0
+assert rewritten_cropped.remaining_to_goal(type("Network", (), {
+    "edges": {12: type("Edge", (), {"length": 60.0})()},
+})()) == 20.0
+print("✅ ⑤ 固定路线首尾裁剪在切边后保持有效区间")
+
+# 切点恰好是终点时，按到达方向选择接近侧子边，保持 route 末边与 goal 一致。
+forward_boundary = split.rewrite_plan_item(PlanItem.goto(
+    (10, 0.4, 1), fixed_route=FixedRoute(((10, 1),), 0.0, 60.0),
+))
+reverse_boundary = split.rewrite_plan_item(PlanItem.goto(
+    (10, 0.4, -1), fixed_route=FixedRoute(((10, -1),), 0.0, 40.0),
+))
+assert forward_boundary.goal == (11, 1.0, 1)
+assert forward_boundary.fixed_route.edges == ((11, 1),)
+assert reverse_boundary.goal == (12, 0.0, -1)
+assert reverse_boundary.fixed_route.edges == ((12, -1),)
+print("✅ ⑥ 切点终点按到达方向保持 goal 与路线末边一致")
 
 print("\n全部通过")

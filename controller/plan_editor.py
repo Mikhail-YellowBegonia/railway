@@ -3,8 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from typing import Callable
 
-from model.plan import Anchor, Plan, PlanCommand, PlanItem, PathPolicy
+from application.commands import (
+    AppendPlanItem,
+    ClearPlan,
+    FinalizePlan,
+    PlanEditResult,
+    RemovePlanItem,
+)
+from model.plan import Anchor, PlanCommand, PlanItem, PathPolicy
 from model.plan_path import PathStart, PlanResolution, resolve_plan_item
 from model.rail_network import RailNetwork
 from model.train_entity import TrainEntity
@@ -25,13 +33,33 @@ class PlanDraft:
 class PlanEditor:
     """把点击序列转换成动态计划意图；不把编辑期路径写入计划。"""
 
-    def __init__(self, network: RailNetwork, passable_fn=None) -> None:
+    def __init__(
+        self,
+        network: RailNetwork,
+        passable_fn=None,
+        command_dispatch: Callable[[object], object] | None = None,
+    ) -> None:
         self.network = network
         self.passable_fn = passable_fn
         self.active = False
         self.train: TrainEntity | None = None
         self.owner: Wagon | None = None
         self.draft = PlanDraft()
+        self._command_dispatch = command_dispatch
+
+    def bind_dispatch(self, command_dispatch: Callable[[object], object]) -> None:
+        """Bind the application command boundary after GameSession construction."""
+        self._command_dispatch = command_dispatch
+
+    def _dispatch(self, command) -> PlanEditResult:
+        if self._command_dispatch is None:
+            return PlanEditResult(
+                False, "plan_edit", "计划编辑错误：尚未绑定应用会话",
+            )
+        result = self._command_dispatch(command)
+        if not isinstance(result, PlanEditResult):
+            raise TypeError(f"unexpected plan command result: {type(result)!r}")
+        return result
 
     def enter(self, train: TrainEntity) -> tuple[bool, str]:
         if not train.is_parked():
@@ -57,17 +85,8 @@ class PlanEditor:
         """结束编辑；动态计划不再预先冻结 n→1 接缝。"""
         if self.owner is None or self.train is None:
             return False, "计划闭环失败：编辑态未开启"
-        plan = self.owner.plan
-        if plan is None or not plan.items:
-            return True, "计划编辑关闭：空计划"
-        # Dynamic plans resolve every leg from the live head after the previous
-        # command completes.  A precomputed loop_route would reintroduce the
-        # exact stale-position contract this editor is meant to avoid.
-        plan.loop_route = None
-        plan.has_wrapped = False
-        plan.requires_closed_cycle = False
-        plan.repeat = True
-        return True, "动态计划已确认：每条命令完成后从当前车头重新寻路"
+        result = self._dispatch(FinalizePlan(self.train, self.owner))
+        return result.ok, result.message
 
     def click_node(self, node_id: int) -> str:
         if not self.active or node_id not in self.network.nodes:
@@ -130,21 +149,21 @@ class PlanEditor:
 
     def remove_current(self) -> tuple[bool, str]:
         """删除当前条目；仅编辑态调用，退出时由既有确认流程重建闭环。"""
-        if self.owner is None or self.owner.plan is None or not self.owner.plan.items:
+        if self.owner is None or self.train is None:
             return False, "计划编辑错误：没有可删除的计划条目"
-        plan = self.owner.plan
-        index = plan.pointer if plan.pointer < len(plan.items) else len(plan.items) - 1
-        removed = plan.remove_at(index)
-        self.draft = PlanDraft()
-        return True, f"已删除第 {index + 1} 条计划：{removed.label}"
+        result = self._dispatch(RemovePlanItem(self.train, self.owner))
+        if result.ok:
+            self.draft = PlanDraft()
+        return result.ok, result.message
 
     def clear_plan(self) -> tuple[bool, str]:
         """清空胜出控制车的计划；只清计划，不改变车厢控制权或运行状态。"""
-        if self.owner is None:
+        if self.owner is None or self.train is None:
             return False, "计划编辑错误：编辑态未开启"
-        self.owner.plan = None
-        self.draft = PlanDraft()
-        return True, "已清空当前控制车的计划"
+        result = self._dispatch(ClearPlan(self.train, self.owner))
+        if result.ok:
+            self.draft = PlanDraft()
+        return result.ok, result.message
 
     def confirm(self) -> tuple[bool, str]:
         result = self.draft.resolution
@@ -159,22 +178,23 @@ class PlanEditor:
             anchors=self.draft.anchors,
             path_policy=PathPolicy.DYNAMIC,
         )
-        if self.owner.plan is None:
-            self.owner.plan = Plan(requires_closed_cycle=True)
-        self.owner.plan.append(item)
-        count = len(self.owner.plan)
-        self.draft = PlanDraft()
-        return True, f"动态前往计划已追加为第 {count} 条"
+        result = self._dispatch(AppendPlanItem(self.train, self.owner, item))
+        if result.ok:
+            self.draft = PlanDraft()
+            return True, f"动态前往计划已追加为第 {result.item_count} 条"
+        return False, result.message
 
     def append_wait_couple(self) -> tuple[bool, str]:
-        if self.owner is None:
+        if self.owner is None or self.train is None:
             return False, "计划编辑错误：编辑态未开启"
-        if self.owner.plan is None:
-            self.owner.plan = Plan(requires_closed_cycle=True)
-        self.owner.plan.requires_closed_cycle = False
-        self.owner.plan.append(PlanItem.wait_couple())
-        self.draft = PlanDraft()
-        return True, f"计划已追加等待连挂为第 {len(self.owner.plan)} 条"
+        result = self._dispatch(AppendPlanItem(
+            self.train, self.owner, PlanItem.wait_couple(),
+            requires_closed_cycle=False,
+        ))
+        if result.ok:
+            self.draft = PlanDraft()
+            return True, f"计划已追加等待连挂为第 {result.item_count} 条"
+        return False, result.message
 
     def append_goto_couple(
         self, target_train: TrainEntity, target_end: str,
@@ -184,7 +204,7 @@ class PlanEditor:
         if not target_train.is_parked():
             return False, "计划编辑错误：连挂目标列车必须停稳"
 
-        from controller.coupling import end_coupler_pos
+        from model.coupling import end_coupler_pos
         end = "head" if target_end == "head" else "tail"
         _position, edge_id, t = end_coupler_pos(target_train, end)
         return self.append_goto_couple_edge(edge_id, target_t=t)
@@ -196,7 +216,7 @@ class PlanEditor:
         """按 edge 创建声明式连挂入口。
 
         计划编辑时不要求 edge 上当前已经存在一列“外部目标车”。这使得
-        headshunt 可以在目标仍属于本编组、端头仍受 PLAY 手动连挂保护时，
+        headshunt 可以在目标仍属于本编组、端头仍受计划连挂约束时，
         预先写下未来的 ``CoupleSelector(edge, direction)``。
 
         ``target_t`` 只用于编辑期预览；运行期候选端头会在同一 edge 上从实时
@@ -247,16 +267,18 @@ class PlanEditor:
             edge_id=edge_id,
             direction=requested_direction,
         )
-        if self.owner.plan is None:
-            self.owner.plan = Plan(requires_closed_cycle=True)
-        self.owner.plan.requires_closed_cycle = False
-        self.owner.plan.append(dynamic_item)
+        result = self._dispatch(AppendPlanItem(
+            self.train, self.owner, dynamic_item,
+            requires_closed_cycle=False,
+        ))
+        if not result.ok:
+            return False, result.message
         self.draft = PlanDraft()
         return True, (
             f"动态连挂计划已追加：edge {edge_id} "
             f"{('dir ' + format(requested_direction, '+d')) if requested_direction else '默认方向'}，"
             "运行时将从当前车头重新寻路，"
-            f"并追加为第 {len(self.owner.plan)} 条"
+            f"并追加为第 {result.item_count} 条"
         )
 
     def append_goto_couple_poi(
@@ -276,10 +298,11 @@ class PlanEditor:
         problems = item.validate(self.network)
         if problems:
             return False, f"计划编辑错误：{'；'.join(problems)}"
-        if self.owner.plan is None:
-            self.owner.plan = Plan(requires_closed_cycle=True)
-        self.owner.plan.requires_closed_cycle = False
-        self.owner.plan.append(item)
+        result = self._dispatch(AppendPlanItem(
+            self.train, self.owner, item, requires_closed_cycle=False,
+        ))
+        if not result.ok:
+            return False, result.message
         self.draft = PlanDraft()
         return True, (
             f"计划已追加声明式 POI 连挂 selector {poi_id[:8]}，"
@@ -291,20 +314,24 @@ class PlanEditor:
             return False, "计划编辑错误：编辑态未开启"
         if not (1 <= after < len(self.train.state.consist.wagons)):
             return False, f"计划编辑错误：无法从车头后第 {after} 位解挂"
-        if self.owner.plan is None:
-            self.owner.plan = Plan(requires_closed_cycle=False)
-        self.owner.plan.requires_closed_cycle = False
-        self.owner.plan.append(PlanItem.decouple(after))
-        return True, f"计划已追加从车头后第 {after} 位解挂"
+        result = self._dispatch(AppendPlanItem(
+            self.train, self.owner, PlanItem.decouple(after),
+            requires_closed_cycle=False,
+        ))
+        if result.ok:
+            return True, f"计划已追加从车头后第 {after} 位解挂"
+        return False, result.message
 
     def append_reverse(self) -> tuple[bool, str]:
-        if self.owner is None:
+        if self.owner is None or self.train is None:
             return False, "计划编辑错误：编辑态未开启"
-        if self.owner.plan is None:
-            self.owner.plan = Plan(requires_closed_cycle=False)
-        self.owner.plan.requires_closed_cycle = False
-        self.owner.plan.append(PlanItem.reverse())
-        return True, f"计划已追加折返为第 {len(self.owner.plan)} 条"
+        result = self._dispatch(AppendPlanItem(
+            self.train, self.owner, PlanItem.reverse(),
+            requires_closed_cycle=False,
+        ))
+        if result.ok:
+            return True, f"计划已追加折返为第 {result.item_count} 条"
+        return False, result.message
 
     def _construction_start(self) -> PathStart:
         assert self.train is not None

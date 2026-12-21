@@ -1,17 +1,22 @@
-# 编组连挂/解挂交互设计（F 阶段完整 UI）
+# 历史交互规格：编组连挂/解挂（F 阶段完整 UI）
 
-> 状态：**已实现**（2026-09，roadmap #1 完成；实现细节见本文件 §5.2 补充与
-> `controller/coupling.py` / `controller/game_loop.py`，回归 `tests/test_couple_ui.py`）。
-> 对应 `docs/roadmap.md` 待办 #1「连挂/解挂真实交互」。
-> 本文是交互规格，行为描述为准；`model/wagon.py` / `model/train_entity.py` 的
+> 当前边界：本文件保留模型层和计划编辑态的车钩契约；PLAY 模式不再提供玩家
+> 直接连挂/解挂入口。下文关于右键/K 手动操作的内容是历史规格，不是当前控制规范。
+
+> 状态：**历史规格**（2026-09，roadmap #1 曾完成；实现细节见本文件 §5.2 补充与
+> `model/coupling.py` / `application/game_session.py`，回归 `tests/test_couple_ui.py`）。
+> 对应历史 roadmap 待办 #1「连挂/解挂真实交互」。Demo 已冻结；当前维护顺序见
+> [`docs/maintenance_plan.md`](maintenance_plan.md)。
+> 本文保留历史交互记录；当前行为以 `docs/maintenance_plan.md` 和
+> `docs/architecture/current.md` 为准。`model/wagon.py` / `model/train_entity.py` 的
 > `Consist.split_at/merged_with`、`decouple_at/couple_with` 已实现且正确，**不改动**，
 > 本文只规约 controller 层（`controller/game_loop.py` PLAY 模式）如何把车钩变成
 > 可发现、可预期、防误触的正式交互，并补渲染与测试。
 
 ## 0. 为什么需要这一项（背景）
 
-### 0.1 roadmap 的原始诉求
-`docs/roadmap.md` #1 原文："玩家交互目前绑定在 `K` 键……没有选哪节车厢分割/连挂
+### 0.1 历史 roadmap 的原始诉求
+历史 roadmap #1 原文："玩家交互目前绑定在 `K` 键……没有选哪节车厢分割/连挂
 到哪辆车的正常交互。"
 
 ### 0.2 与代码现状的出入（核对结论）
@@ -42,7 +47,7 @@
 4. 全部拒绝路径有可见反馈（沿用项目约定：拒绝保持现状、给 console 回显 + 屏内
    tooltip），不再静默。
 5. 自动化回归：模型层 + controller 层端到端，覆盖解挂/连挂/拒绝分支。
-6. 同步文档：`docs/roadmap.md` #1 标 ✅；`docs/train_control.md` F 章节、CLAUDE.md
+6. 同步历史记录：roadmap #1 标 ✅；`docs/train_control.md` F 章节、CLAUDE.md
    按键表、`docs/consist_ui.md` 状态从"草稿"改为"已实现"；清掉 `game_loop.py` 里
    过时的"临时调试固定第一节"注释。
 

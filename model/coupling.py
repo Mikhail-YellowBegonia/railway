@@ -1,9 +1,8 @@
 """编组连挂/解挂的几何配对判定（纯逻辑，无 pygame/view 依赖）。
 
-对应 docs/consist_ui.md（F 阶段完整 UI 规格，2026-09 定稿）。数据层原语
-（TrainEntity.decouple_at / couple_with，Consist.split_at / merged_with）
-已经正确且不受影响——本模块只规约 controller 层的"哪列车的哪个端头可以跟
-哪列车的哪个端头连挂 / 谁离谁最近"，供 GameLoop 交互与端到端测试共用。
+本模块规约“哪列车的哪个端头可以连挂，以及哪一对最近”，供计划调度、
+应用会话和 UI 查询共用。实际编组变换由 TrainEntity / Consist 执行；
+跨列车的运行期编排由 GameSession 负责。
 
 关键语义（与 specs §5 一致）：
 - 四种暴露端组合都可形成机械连接。头头/尾尾会先归一化其中一列的**逻辑**
@@ -87,7 +86,7 @@ def head_hook_offset(train: "TrainEntity") -> float:
     get_end_coupler_data 里车头钩位置 = 头转向架位姿 + heading * head_offset
     （head_offset = bogies[0].pos - coupler_1_pos）。下达"驶向对方车尾"的指令时，
     目标 (edge_id, t) 是转向架停车点；要让**车钩**精确停在对方尾钩处，需提前
-    head_offset 停车（见 controller/game_loop.py::_issue_goal_order 的
+    head_offset 停车（见计划路径接入逻辑的
     stop_before_m 参数）。
     """
     wagon = train.state.consist.wagons[0]
@@ -136,7 +135,7 @@ def couple_match_for_ends(
 
 # 连挂驶向的护栏距离（米）：A 头钩 → B 尾钩 直线距离超过此值不下达。这只是
 # 防"点到天边另一辆列车就开一整张图"的误触护栏——**真实可达性交给寻路**
-# （_issue_goal_order → find_path_from_point，支持折返/绕行），不再做"就近微调"
+# （计划路径解析 → find_path_from_point，支持折返/绕行），不再做"就近微调"
 # 级别的几何预判（2026-09 bug1 用户拍板放宽，见 docs/consist_ui.md §5.2）。
 DRIVE_COUPLE_MAX_DIST = 2000.0
 
@@ -168,7 +167,7 @@ def drive_couple_goal(
 
     返回 None = 不可"前进对接"（已越过 / 逆行对顶 / 相距超护栏 / 未停），
     调用方提示用户。返回 (edge_id, t) = B 尾钩所在 edge/t，调用方用
-    `_issue_goal_order(..., stop_before_m=head_hook_offset(A))` 下达。
+    计划执行器以 `stop_before_m=head_hook_offset(A)` 下达。
     """
     if not train_a.is_parked() or not target_train.is_parked():
         return None
@@ -200,7 +199,7 @@ def find_couple_pair(
     """在 others 中找可与 train_a 连挂的最近配对。
 
     规则（specs §5.1/§5.3）：
-    - 只检查合法"反向端"组合：A 尾 ↔ B 头、A 头 ↔ B 尾。
+    - 检查头尾、尾头、头头、尾尾四种暴露端组合。
     - 两端头距离 < max_dist，且接触端切线方向一致（_ends_aligned）。
     - 多个候选满足时返回端头距离最近的一对（并列按 others 顺序）。
     - train_a 必须停放（is_parked），否则返回 None（调用方负责提示）。
@@ -237,7 +236,7 @@ def try_couple_to(
     target_end: str,
     max_dist: float = COUPLE_DIST,
 ) -> CoupleMatch | None:
-    """K 键手动连挂：只尝试与悬停端头（target_train 的 head/tail）这一对配对。
+    """显式端头配对：只尝试 target_train 的指定 head/tail 这一对。
 
     规则（specs §5.1 反向端配对）：
     - target_end='head' → 只允许 A 车尾钩 ↔ B 车头钩（A 在前面被 B 追尾）。
@@ -246,8 +245,9 @@ def try_couple_to(
       接触端 = A 车头端 · B 车尾端。
     两端头距离 < max_dist 且接触端切线一致才返回 CoupleMatch。
 
-    与 find_couple_pair 的区别：后者在全部 others 里找最近的一对（停车事件自动
-    连挂用）；这里绑定到玩家悬停的明确目标（不歧义，specs §5.3）。
+    与 find_couple_pair 的区别：后者可在给定候选列车中找最近的一对（计划
+    ``goto_couple`` 到站事件使用）；这里绑定到调用方指定的明确目标（不歧义，
+    specs §5.3）。
 
     两车都必须停放；不修改任何状态，纯判定。
     """

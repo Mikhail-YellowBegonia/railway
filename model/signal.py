@@ -13,8 +13,8 @@ Step 2 的手动 toggle 交互已废弃（颜色现在完全由占用状态决�
   `len(incident_edge_ids)` 个独立信号槛位，每个槛位保护"进入某条边的
   某个方向"这件事本身，与"从哪条边过来"无关（同一槛位可能被多条不同
   的来向共享，符合现实道岔口信号的行为）。
-- 信号机本身放置在真节点上（玩家点击 Edge 中途会先 split_edge_at，
-  由 controller 层负责，见 editor.py），signals 集合的元素仍是
+- 信号机本身放置在真节点上（玩家点击 Edge 中途会先经 TopologyService
+  执行受保护切边；Editor 只负责命中和几何手势），signals 集合的元素仍是
   DirectedEdge，不需要额外记录"挂在哪个 Node"——DirectedEdge 已经
   隐含了这个信息（tail_node 就是信号所在的物理位置）。
 

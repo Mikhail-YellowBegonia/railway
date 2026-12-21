@@ -1,4 +1,9 @@
-# Architecture debt register
+# Historical architecture debt register
+
+> This is a historical inventory from the first post-demo stabilization pass.
+> The active source of truth is [`docs/architecture/current.md`](architecture/current.md)
+> and [`docs/maintenance_plan.md`](maintenance_plan.md). Do not add new work items
+> here; migrate them to the active plan when they become relevant.
 
 > Current scope: the post-demo stabilization phase. This document records debt that
 > affects the next planned features. It is not a commitment to redesign the project
@@ -79,19 +84,14 @@ have one ownership rule rather than being handled ad hoc by `GameLoop`.
 
 ### A0.4 Train-control authority
 
-**Status: first slice implemented (2026-09-24).** `TrainControlAuthority` now
-names the runtime owner as `plan`, `plan_paused`, `manual_takeover`, or `none`.
-Normal right-click orders and manual K coupling remain available as a deliberate
-temporary takeover/debug mode; they do not transfer or delete the wagon-owned
-plan. `PlanDispatcher` owns the plan state and drops its execution lease when a
-manual goal differs. This preserves the existing behavior while making the
-ownership boundary observable and testable. A later UX pass may rename or hide
-the takeover wording, but no product decision is currently required.
+**Status: superseded by the 2026-10-10 control-boundary decision.**
+`TrainControlAuthority` now names only `plan`, `plan_paused`, or `none`.
+PLAY right-click orders, manual K coupling, and PLAY `R` are removed; ordinary
+parking does not infer a coupling intent. The schedule is the only runtime
+control entry, while model coupling/decoupling/reversal primitives remain for
+schedule execution. This section is retained as an historical architecture note.
 
-Define the relationship between normal plan execution and temporary driving before
-building plan preview. Decide whether temporary driving is removed completely or
-retained only as an explicitly named emergency/debug takeover, and specify how it
-affects the active plan, pointer, signal waiting, coupling, and persistence.
+The former temporary-driving decision is closed by the current maintenance plan.
 
 ## Deferred debt
 

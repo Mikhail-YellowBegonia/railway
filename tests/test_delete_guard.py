@@ -3,8 +3,8 @@
 修复语义（与 Transport Fever 2 / OpenTTD 一致）：**拒绝删除被列车占用
 （occupied）或已预约/待走（route）的轨道**——被删的 edge_id 会留在列车状态里
 成悬空引用，下一帧 `TrainDispatcher.tick`（`network.edges[eid]`）或
-kinematics 重建即 KeyError 崩溃（已复现）。检查在 GameLoop 的 DELETE 点击
-分支（`_rail_delete_blocked_reason`），Editor 保持对列车零耦合。
+kinematics 重建即 KeyError 崩溃（已复现）。规则位于无窗口 TopologyService，
+GameLoop 的 DELETE 点击分支只传递 Editor 命中对象；Editor 保持对列车零耦合。
 
 覆盖：
 ① 被占用边 → 拒绝（边保留）；
@@ -67,10 +67,10 @@ try:
     tA = mk(ge1.edge_id, 40.0, 60.0)
     tB = mk(ge0.edge_id, 40.0, 60.0)
     tB.state.occupancy.route = [(ge1.edge_id, 1)]
-    gl.trains = [tA, tB]
+    gl.replace_trains([tA, tB])
     gl.editor.set_mode(EditMode.DELETE)
 
-    locked = gl._train_locked_edges()
+    locked = gl.session.topology.train_locked_edges()
     assert {ge0.edge_id, ge1.edge_id} <= locked, f"占用+预约边应锁定，实际 {locked}"
     print("✅ 锁定集合 = 列车 occupied ∪ route:", sorted(locked))
 
@@ -118,7 +118,7 @@ try:
     tA2 = mk2(1, 40.0, 60.0)      # 占 e1
     tB2 = mk2(0, 40.0, 60.0)      # 占 e0
     tB2.state.occupancy.route = [(1, 1)]   # 预约 e1
-    gl2.trains = [tA2, tB2]
+    gl2.replace_trains([tA2, tB2])
     sw, sh = gl2.surface.get_size()
 
     def click_world(x, y=0.0):

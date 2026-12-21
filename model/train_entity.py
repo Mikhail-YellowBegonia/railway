@@ -12,7 +12,7 @@
 - **禁止**：把"这节车厢是什么"（物理属性 / 载货 / **调度计划**）挂到这里——
   计划归**控制车（车厢）**所有（"每个控制车都有一个司机，有自己的任务，与列车
   无关"）。解挂/连挂会重建编组实体，挂在这里的域数据会被**静默丢弃**
-  （实测证据见 `docs/roadmap.md` #9-B3）。
+  （实测证据见历史计划层审计记录）。
 - 位置真值仍是 B 桶（方案 A）：**不把运动学真值下沉到车厢**，位置随存档写快照。
 """
 from __future__ import annotations
@@ -615,14 +615,14 @@ class TrainEntity:
         """将 rear 连挂到本列车车尾，返回合并后的新停放实体。
 
         前提：两车都必须已停车——同 decouple_at，数据层断言不依赖调用方
-        自觉。几何对齐条件（车钩距离/朝向）仍由 GameLoop 层的 _try_couple
-        负责检查，那部分是"游戏规则"而非"物理不变量"，留在 controller。
+        自觉。几何对齐条件（车钩距离/朝向）由 model.coupling 负责检查，
+        GameSession 在配对成功后编排方向归一化、实体合并和计划通知。
 
         调用方负责：
         - 从 trains 列表移除 self 和 rear，加入返回的新实体
         """
         # 自反断言（2026-09-10，惰性落地 T2-5 / 审计 B5）：UI 层已挡住"自己连自己"
-        # （GameLoop._couple_to_hovered 的 `target_train is front`、coupling.find_couple_pair
+        # （计划连挂的目标校验、coupling.find_couple_pair
         # 排除自身），但模型层原先没有防线——实测 couple_with(self) 不报错，会产出
         # "同一 WagonConfig 对象在编组内重复、total_mass 翻倍、几何重叠"的损坏编组。
         if rear is self:

@@ -9,7 +9,11 @@ from model.rail_network import RailNetwork, Vec3
 def load_geojson(path: str | Path, epsilon: float = 0.01) -> RailNetwork:
     with open(path, "r") as f:
         data = json.load(f)
+    return network_from_document(data, epsilon)
 
+
+def network_from_document(data: dict, epsilon: float = 0.01) -> RailNetwork:
+    """Build geometry from an already-read GeoJSON document."""
     network = RailNetwork()
     lines = _extract_linestrings(data)
 
@@ -35,10 +39,14 @@ def load_signals(path: str | Path, network: RailNetwork, epsilon: float = 0.01):
 
     返回一个新建的 SignalTable；旧存档没有 "signals" 字段时返回空表。
     """
-    from model.signal import SignalTable
-
     with open(path, "r") as f:
         data = json.load(f)
+    return signals_from_document(data, network, epsilon)
+
+
+def signals_from_document(data: dict, network: RailNetwork, epsilon: float = 0.01):
+    """Restore signal placements against the same document's network."""
+    from model.signal import SignalTable
 
     signals = SignalTable()
     records = data.get("signals", [])
@@ -89,10 +97,15 @@ def load_pois(path: str | Path, network: RailNetwork, epsilon: float = 0.01):
     Node 用坐标反查；Edge 用无方向的两端坐标反查。任一成员失效时跳过整条 POI，
     避免静默改变集合语义。
     """
-    from model.poi import POIKind, POIMemberKind, POITable
-
     with open(path, "r") as f:
         data = json.load(f)
+    return pois_from_document(data, network, epsilon)
+
+
+def pois_from_document(data: dict, network: RailNetwork, epsilon: float = 0.01):
+    """Restore POIs without reading the session file again."""
+    from model.poi import POIKind, POIMemberKind, POITable
+
     table = POITable()
     for rec in data.get("pois", []):
         try:
@@ -138,10 +151,15 @@ def load_pois(path: str | Path, network: RailNetwork, epsilon: float = 0.01):
 
 
 def load_stations(path: str | Path, platforms):
-    from model.poi import StationTable
-
     with open(path, "r") as f:
         data = json.load(f)
+    return stations_from_document(data, platforms)
+
+
+def stations_from_document(data: dict, platforms):
+    """Restore station groups against the document's restored POIs."""
+    from model.poi import StationTable
+
     table = StationTable()
     for rec in data.get("stations", []):
         try:

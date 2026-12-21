@@ -1,8 +1,8 @@
-"""P4 路网拓扑变更的纯模型协调工具。
+"""P4 路网拓扑变更的纯模型改写规则。
 
 RailNetwork 只维护几何，不知道列车、信号或计划。这里集中定义"哪些引用必须保护"和
-"切边后如何机械改写"，由 GameLoop 在真正调用 split_edge_at 前后组成一次操作；
-Editor 因而不依赖计划/列车/信号。
+"切边后如何机械改写"；跨领域事务由 application.TopologyService 组成，Editor 因而
+不依赖计划、列车或信号。
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Iterable
 
-from model.plan import CoupleSelector, FixedRoute, Plan, PlanItem
+from model.plan import CoupleSelector, FixedRoute, Goal, Plan, PlanItem
 
 
 DirectedEdge = tuple[int, int]
@@ -26,6 +26,7 @@ class EdgeSplit:
     old_node_b_id: int
     first_edge_id: int       # 原 node_a → 新节点
     second_edge_id: int      # 新节点 → 原 node_b
+    old_edge_length: float
 
     def replace_directed(self, directed: DirectedEdge) -> tuple[DirectedEdge, ...]:
         edge_id, direction = directed
@@ -36,12 +37,55 @@ class EdgeSplit:
         return ((self.second_edge_id, -1), (self.first_edge_id, -1))
 
     def rewrite_fixed_route(self, route: FixedRoute) -> FixedRoute:
-        edges = tuple(
+        edges = list(
             child
             for directed in route.edges
             for child in self.replace_directed(directed)
         )
-        return replace(route, edges=edges)
+        start_offset = route.start_offset
+        end_offset = route.end_offset
+
+        # FixedRoute offsets are measured into the first/last listed edge.  A
+        # split can put that crop wholly beyond one child, so normalize the
+        # route instead of leaving an offset larger than its new boundary edge.
+        if route.edges and route.edges[0][0] == self.old_edge_id:
+            first_direction = route.edges[0][1]
+            leading_length = self.old_edge_length * (
+                self.t if first_direction > 0 else 1.0 - self.t
+            )
+            if start_offset >= leading_length and len(edges) > 1:
+                edges.pop(0)
+                start_offset -= leading_length
+        if route.edges and route.edges[-1][0] == self.old_edge_id:
+            last_direction = route.edges[-1][1]
+            trailing_length = self.old_edge_length * (
+                1.0 - self.t if last_direction > 0 else self.t
+            )
+            if end_offset >= trailing_length and len(edges) > 1:
+                edges.pop()
+                end_offset -= trailing_length
+        return replace(
+            route,
+            edges=tuple(edges),
+            start_offset=max(0.0, start_offset),
+            end_offset=max(0.0, end_offset),
+        )
+
+    def rewrite_goal(self, goal: Goal | None) -> Goal | None:
+        if goal is None or goal[0] != self.old_edge_id:
+            return goal
+        _old_edge_id, old_t, direction = goal
+        # At the exact split point, retain the child from which the train
+        # approaches.  This keeps FixedRoute's terminal directed edge aligned
+        # with the rewritten goal after a fully cropped child is removed.
+        use_first = old_t < self.t or (old_t == self.t and direction > 0)
+        if use_first:
+            return (self.first_edge_id, old_t / self.t, direction)
+        return (
+            self.second_edge_id,
+            (old_t - self.t) / (1.0 - self.t),
+            direction,
+        )
 
     def rewrite_plan_item(self, item: PlanItem) -> PlanItem:
         """返回改写后的不可变条目；没有命中时原对象原样返回。"""
@@ -55,11 +99,7 @@ class EdgeSplit:
             changed = True
 
         if goal is not None and goal[0] == self.old_edge_id:
-            _edge_id, old_t, direction = goal
-            if old_t < self.t:
-                goal = (self.first_edge_id, old_t / self.t, direction)
-            else:
-                goal = (self.second_edge_id, (old_t - self.t) / (1.0 - self.t), direction)
+            goal = self.rewrite_goal(goal)
             changed = True
 
         rewritten_anchors = tuple(

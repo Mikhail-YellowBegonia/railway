@@ -2,12 +2,12 @@
 
 覆盖：
 1. 模型层：多节解挂 → 位置连续；原样 couple 回来（回归基线）。
-2. controller.coupling 纯判定：find_couple_pair（距离最近）、try_couple_to
+2. model.coupling 纯判定：find_couple_pair（距离最近）、try_couple_to
    （显式端头）、四端组合归一化、自己端头拒绝。
 3. GameLoop 层端到端（SDL dummy driver）：
-   - 解挂：悬停内部车钩 + K → trains 2+2，位置连续；
-   - 手动连挂：悬停其它列车端头 + K（已贴住）→ 立即 couple；
-   - 自动连挂：右键/指令驶向对方车尾，停车事件帧自动 couple；
+   - PLAY K 边界：悬停内部车钩也不直接解挂；
+   - PLAY K 边界：悬停端头不直接 couple；计划伙伴到站才自动 couple；
+   - 普通停车边界：没有计划伙伴时不自动 couple；
    - 拒绝：行驶中不可解挂、自己端头不连挂、端头不共线不连挂、左键不触发解挂。
 4. 信号豁免（docs/consist_ui.md §5.5）：有信号保护区间内，连挂驶向能冒进
    目标占用的受保护区间；解挂分离后前段驶离不被后段占的共享边卡住。
@@ -26,7 +26,9 @@ from model.train_entity import TrainEntity, TrainState
 from model.train_physics import RealisticElectric
 from model.pathfinding import _directed_from
 
-from controller.coupling import couple_match_for_ends, find_couple_pair, try_couple_to
+from model.coupling import (
+    couple_match_for_ends, find_couple_pair, try_couple_to, head_hook_offset,
+)
 
 DT = 1.0 / 60.0
 
@@ -216,6 +218,7 @@ print("\n--- GameLoop 端到端 ---")
 import pygame
 from controller.game_loop import GameLoop
 from controller.editor import EditMode
+from application.game_session import TickResult
 
 # 建一个小地图存档：临时 geojson（20m 直边 x4）
 import json, tempfile
@@ -228,12 +231,32 @@ with open(tmp_geo, "w") as f:
     json.dump(data, f)
 
 gl = GameLoop(tmp_geo)  # SAVE_PATH 存在时会被覆盖加载——用 monkey 方式绕开
-# GameLoop 优先加载 SAVE_PATH(manual_track)，这里直接重建 network 以测试轨道为准
+# GameLoop 优先加载 SAVE_PATH(manual_track)，通过显式世界替换入口安装测试轨道。
 from model.geojson_loader import load_geojson
-gl.network = load_geojson(tmp_geo)
-gl.editor.network = gl.network
-gl.signals.prune_missing(gl.network)
-gl.block_manager.rebuild(gl.network, gl.signals)
+replacement_network = load_geojson(tmp_geo)
+from model.signal import SignalTable
+from model.poi import POITable, StationTable
+gl.replace_world(
+    replacement_network, SignalTable(), POITable(), StationTable(), [],
+)
+assert gl.network is gl.session.network is replacement_network
+assert gl.trains is gl.session.trains
+assert gl.editor.network is replacement_network
+assert gl.plan_editor.network is replacement_network
+assert gl.poi_editor.network is replacement_network
+try:
+    gl.network = replacement_network
+except AttributeError:
+    pass
+else:
+    raise AssertionError("GameLoop network must not be rebound outside replace_world()")
+try:
+    gl.trains = []
+except AttributeError:
+    pass
+else:
+    raise AssertionError("GameLoop trains must not be rebound outside replace_trains()")
+print("✅ GameLoop 世界/列车属性由 Session 单一持有，显式替换同步全部适配器")
 
 netT = gl.network
 et = list(netT.edges.values())
@@ -263,7 +286,9 @@ def drive_frames(n):
             gl.dispatcher.tick(tt, DT_SIM, tt.v_target, gl.trains)
         for tt in gl.trains:
             if id(tt) in moving_before and tt.is_parked():
-                gl._auto_couple_on_stop(tt)
+                couple_event = gl.session.auto_couple_on_stop(tt)
+                if couple_event is not None:
+                    gl._apply_session_events(TickResult((), {}, coupled=(couple_event,)))
         gl.signals.prune_missing(gl.network)
         gl.block_manager.rebuild(gl.network, gl.signals)
         gl.block_manager.tick_reservations(gl.trains)
@@ -325,7 +350,7 @@ gl.active_train = t1
 gl.editor.set_mode(EditMode.PLAY)
 gl._hovered_coupler = None
 
-# 3a. 悬停内部车钩 idx=0 → K → 解挂 1+2
+# 3a. PLAY 悬停车钩 + K 不再直接解挂；解挂仅由计划执行。
 w_s, h_s = gl.surface.get_width(), gl.surface.get_height()
 couplers0 = t1.kinematics.get_coupler_positions(t1.state.s)
 cp = couplers0[0]
@@ -335,10 +360,13 @@ assert hit is not None and hit[1] == "internal", f"应命中内部车钩: {hit}"
 gl._hovered_coupler = hit
 pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_k))
 drive_frames(3)
-assert len(gl.trains) == 2, f"K 解挂后应有 2 列，实际 {len(gl.trains)}"
-sizes = sorted(len(tt.state.consist.wagons) for tt in gl.trains)
-assert sizes == [1, 2], f"解挂 3 节应在 idx0 拆成 1+2: {sizes}"
-print(f"✅ 解挂（悬停内部车钩 + K）: 3 → {'+'.join(str(s) for s in sizes)}")
+assert len(gl.trains) == 1 and len(gl.trains[0].state.consist.wagons) == 3, \
+    "PLAY K 不应直接解挂"
+print("✅ PLAY K 边界：不直接解挂，计划编辑器才创建解挂动作")
+
+# 模型层仍支持解挂/复挂，供计划执行和几何不变量测试使用。
+front, rear = t1.decouple_at(0)
+gl.trains[:] = [front, rear]
 
 # 位置连续性：两段端头应贴近（用世界坐标判定前/后段：前段车头 x 更大）
 def _head_x(tt):
@@ -353,7 +381,7 @@ gap = (f_tail - r_head).length()
 assert gap < 5.0, f"解挂后前段尾钩与后段头钩应贴近: {gap}"
 print(f"✅ 解挂位置连续：端头间隙 {gap:.2f} m")
 
-# 3b. 悬停前段车尾端头 → K 手动连挂（已贴住 <1m）
+# 3b. PLAY K 不再直接连挂；模型层仍可还原编组。
 lead, trail = by_head  # lead = x 较大者（前段）
 gl.active_train = lead
 head_d, tail_d = trail.kinematics.get_end_coupler_data(trail.state.s)
@@ -368,79 +396,44 @@ if hit2 is None or hit2[0] is not trail or hit2[1] != "end":
 gl._hovered_coupler = hit2
 pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_k))
 drive_frames(3)
-assert len(gl.trains) == 1 and len(gl.trains[0].state.consist.wagons) == 3, \
-    f"手动连挂应还原 3 节: {[len(tt.state.consist.wagons) for tt in gl.trains]}"
-print("✅ 手动连挂（悬停端头 + K，已贴住）: 1+2 → 3")
+assert len(gl.trains) == 2, "PLAY K 不应直接连挂"
+print("✅ PLAY K 边界：不直接连挂，计划 goto_couple 才触发连挂")
 
-# 3b2. bug1 回归（2026-09）：解挂两段紧贴，悬停**错误端**（不贴住的端）按 K
-#      也应能撤销解挂——情形 1 两端都试，修复"显然可连却被提示方向不对"。
+# 复原，继续使用后续计划自动连挂场景。
+gl.trains[:] = [t1]
+
+# 3c. 计划停车事件自动连挂：只有计划运行时明确的 partner 才能触发。
 gl.trains.clear()
 gl._hovered_coupler = None
-tB1x = make_train(netT, [(et[0].edge_id, 1), (et[1].edge_id, 1), (et[2].edge_id, 1)],
-                  [20.0, 20.0, 20.0])
-tB1x.state.occupancy = OccupancyState(
+source = make_train(netT, [(et[0].edge_id, 1), (et[1].edge_id, 1), (et[2].edge_id, 1)],
+                    [20.0, 18.0, 22.0])
+source.state.occupancy = OccupancyState(
     occupied=[(et[0].edge_id, 1), (et[1].edge_id, 1), (et[2].edge_id, 1)],
     occupied_offset=0.0, s=60.0, route=[])
-tB1x.kinematics = tB1x._build_kinematics()
-Fx, Rx = tB1x.decouple_at(0)   # 1+2, 紧贴（F 尾贴 R 头）
-def _hx(tt):
-    return tt.kinematics._path_kin.pose_at(tt.state.abs_s).position.x
-gl.trains.append(Fx); gl.trains.append(Rx)
-gl.active_train = Fx   # 前段
-gl.editor.set_mode(EditMode.PLAY)
-# 悬停 R 的 **tail** 端（不贴住的那端）——贴住的是 R 的 head 端
-gl._hovered_coupler = (Rx, "end", "tail")
-pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_k))
-drive_frames(3)
-assert len(gl.trains) == 1 and len(gl.trains[0].state.consist.wagons) == 3, \
-    f"悬停错误端也应撤销解挂（另一端贴住）: trains={[len(tt.state.consist.wagons) for tt in gl.trains]}"
-print("✅ bug1 回归：解挂两段悬停非贴住端 + K 也能撤销解挂")
-
-# 3c. 停车事件自动连挂（docs/consist_ui.md §5.2/§9-4）：真实驱车路径。
-# A 停在 x=20（车身 0..20），B 停在 x=40..80；对 A 下达"驶向 B 车尾端头"的
-# K 连挂指令（_couple_to_hovered → 提前 head_offset 停车），跑仿真帧直到
-# A 停车事件触发自动连挂。这同时验证 §5.2 的 stop_before 修正（车钩对准而非
-# 转向架压线）与 §9-4 的"一律自动"。
-gl.trains.clear()
-gl._hovered_coupler = None
-tA1 = make_train(netT, [(et[0].edge_id, 1), (et[1].edge_id, 1)], [20.0, 18.0])
-tA1.state.occupancy = OccupancyState(occupied=[(et[0].edge_id, 1), (et[1].edge_id, 1)],
-                                     occupied_offset=0.0, s=20.0, route=[])
-tB1 = make_train(netT, [(et[2].edge_id, 1), (et[3].edge_id, 1)], [20.0, 20.0])
-tB1.state.occupancy = OccupancyState(occupied=[(et[2].edge_id, 1), (et[3].edge_id, 1)],
-                                     occupied_offset=0.0, s=40.0, route=[])
-tA1.kinematics = tA1._build_kinematics()
-tB1.kinematics = tB1._build_kinematics()
-gl.trains.append(tA1)
-gl.trains.append(tB1)
+source.kinematics = source._build_kinematics()
+tA1, tB1 = source.decouple_at(0)
+gl.trains.extend([tA1, tB1])
 gl.active_train = tA1
 tA1.v_target = 12.0
 gl.editor.set_mode(EditMode.PLAY)
-# K 连挂驶向：悬停 B 车尾端头
-gl._hovered_coupler = (tB1, "end", "tail")
-pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_k))
-drive_frames(3)  # 处理按键 + 下达指令
-assert not tA1.is_parked() or len(gl.trains) == 2, "下达驶向指令后 A 应处于行驶或等待"
-
-# 跑到自动连挂（上限 90 秒仿真）
-auto_coupled = False
-for _ in range(60 * 90):
-    if len(gl.trains) == 1:
-        auto_coupled = True
-        break
-    drive_frames(30)
-assert auto_coupled, "驶向 B 车尾后应在停车事件帧自动连挂"
+# 计划式连挂：直接设置与 PlanDispatcher 等价的运行时伙伴，再处理停车事件。
+tA1.couple_approach_partner = tB1
+couple_event = gl.session.auto_couple_on_stop(tA1)
+assert couple_event is not None
+gl._apply_session_events(TickResult((), {}, coupled=(couple_event,)))
+assert gl.active_train is couple_event.new_train
+assert gl.inspect_train is None and gl._hovered_coupler is None
 assert len(gl.trains) == 1, f"自动连挂后应剩 1 列: {len(gl.trains)}"
-assert len(gl.trains[0].state.consist.wagons) == 4, \
-    f"自动连挂后应为 2+2=4 节: {len(gl.trains[0].state.consist.wagons)}"
-print("✅ 停车事件自动连挂（真实驱车 → K 驶向 → 到位自动挂）: 2+2 → 4")
+assert len(gl.trains[0].state.consist.wagons) == 3, \
+    f"自动连挂后应为 1+2=3 节: {len(gl.trains[0].state.consist.wagons)}"
+print("✅ 计划停车事件自动连挂（明确 partner）: 1+2 → 3")
 
 # 3d. 回归：已停放列车（无停车事件）不会被反复连挂——直接再调一次应无副作用
-gl._auto_couple_on_stop(gl.trains[0])
+assert gl.session.auto_couple_on_stop(gl.trains[0]) is None
 assert len(gl.trains) == 1, "停放多时的列车不应触发新的连挂"
 print("✅ 回归：非停车事件不触发额外连挂")
 
-# 3e. 回归：普通右键寻路（非车钩目标）停在不挨任何列车车钩处 → 不自动连挂
+# 3e. 回归：普通停车（无计划伙伴）不自动连挂
 gl.trains.clear()
 gl._hovered_coupler = None
 tP1 = make_train(netT, [(et[0].edge_id, 1)], [20.0])   # 停在 x=0..20，头朝 +x（头 x=20）
@@ -455,12 +448,13 @@ gl.trains.append(tP2)
 gl.active_train = tP1
 tP1.v_target = 12.0
 gl.editor.set_mode(EditMode.PLAY)
-# 目标：e2 起点 x=40 之前的一段普通轨道点（x=30，tP1 头 x=20 → 只需开 10m）
-gl._issue_goal_order(tP1, et[2].edge_id, 0.0, "普通寻路到 x=40 前方")
+# 目标：无计划列车经过普通调度 route 停在另一列车附近，不应推断连挂意图。
+tP1.assign_route([(et[1].edge_id, 1), (et[2].edge_id, 1)], 20.0,
+                 (et[2].edge_id, 0.0, 1))
 drive_frames(60 * 20)  # 最多 20 秒
 # 车应停目标附近（不在任何端头车钩 1m 内），不得自动连挂
 assert len(gl.trains) == 2, f"普通寻路停在不挨车钩处不应自动连挂: trains={len(gl.trains)}"
-print("✅ 回归：普通右键寻路不挨车钩停车 → 不自动连挂")
+print("✅ 回归：无计划伙伴的普通停车 → 不自动连挂")
 
 gl.running = False
 pygame.quit()
@@ -475,7 +469,7 @@ from model.signal import SignalTable
 from model.block import BlockManager
 from model.dispatch import TrainDispatcher
 from model.pathfinding import find_path_from_point
-from controller.coupling import head_hook_offset
+from model.coupling import head_hook_offset
 
 
 def _mk(net, edges, lens, s):
@@ -588,7 +582,7 @@ print("✅ 安全网：豁免配对专属，第三方列车仍被信号拦截（
 #     （end_heading）。这里断言：接触端切线判据在弧上贴住时仍可连、相距远
 #     不再因首节朝向被误杀。
 #     自建 90° 弧网络（不依赖 manual_track 存档，避免存档拓扑漂移导致测试失效）。
-from controller.coupling import end_heading, end_coupler_pos
+from model.coupling import end_heading, end_coupler_pos
 net_arc = RailNetwork()
 # 90° 弧：A(0,0) -- B(切点) -- C(r,r) 构造一个半径 170 的 1/4 圆。
 # 用 add_edge 的 3 点弧约定 [A, B, C]，B 是两端切线交点。
@@ -635,7 +629,7 @@ print(f"✅ 弧上同向相距远：try_couple_to 返回 None（交就近对接/
 
 # 4e. drive_couple_goal 就近对接判定（问题 1 回归，2026-09）：前进可对接 vs
 #     已越过需倒车 vs 不相邻。自建直线网络，不依赖存档。
-from controller.coupling import drive_couple_goal
+from model.coupling import drive_couple_goal
 net_d = RailNetwork()
 for _x in (0.0, 60.0, 120.0, 180.0):
     net_d.add_node(Vec3(_x, 0.0, 0.0))

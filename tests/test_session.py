@@ -217,7 +217,7 @@ try:
         remaining_to_goal=0.0, v=0.0, consist=Consist(wagons=wagons)),
         netg, RealisticElectric())
     Fg, Rg = Tg.decouple_at(1)  # 2+1，互设 split_sibling
-    gl1.trains = [Fg, Rg]
+    gl1.replace_trains([Fg, Rg])
     from model.geojson_writer import write_geojson
     write_geojson(gl1.network, _tmp_save, signals=gl1.signals, trains=gl1.trains)
     gl1.running = False
@@ -265,19 +265,19 @@ try:
     from controller.game_loop import GameLoop
     DT9 = 1.0 / 60.0
 
-    def _place9(eid, head_s, direction=1):
+    def _place9(network, eid, head_s, direction=1):
         wagons = [_csw2(length=20.0, mass=50.0, P_rated=3000.0)]
         occ = _Occ2(occupied=[(eid, direction)], occupied_offset=0.0,
                     s=head_s, route=[])
         t = _TE2(_TS2(occupancy=occ, remaining_to_goal=0.0, v=0.0,
-                      consist=_C2(wagons=wagons)), _net9, _RE2())
+                      consist=_C2(wagons=wagons)), network, _RE2())
         t.kinematics = t._build_kinematics()
         return t
 
     # 第一实例：e0 内 x=30 起步 → 下达 e5 t0.5 → 行驶 8s（中途态）→ S 保存
     _glA = GameLoop(_save9)
-    _tA = _place9(_e9[0].edge_id, head_s=30.0)
-    _glA.trains = [_tA]
+    _tA = _place9(_glA.network, _e9[0].edge_id, head_s=30.0)
+    _glA.replace_trains([_tA])
     _glA.active_train = _tA
     _glA.train_v_target = 10.0
     _tA.v_target = 10.0

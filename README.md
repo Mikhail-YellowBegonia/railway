@@ -56,12 +56,15 @@ The long-term vision is:
 
 ## Development status
 
-The prototype-to-demo roadmap is complete and archived in
+The Demo baseline is frozen after full manual-play verification. Current
+maintenance and architecture work is tracked in
+[`docs/maintenance_plan.md`](docs/maintenance_plan.md), with the target and
+current architecture described in
+[`docs/architecture/current.md`](docs/architecture/current.md).
+The original prototype roadmap is historical material in
 [`docs/archive/roadmap-prototype-to-demo.md`](docs/archive/roadmap-prototype-to-demo.md).
-The current work starts with save management and architecture stabilization; see
-[`docs/roadmap_next.md`](docs/roadmap_next.md),
-[`docs/architecture_debt.md`](docs/architecture_debt.md), and the
-[`demo release checklist`](docs/release/demo_release.md).
+The release checklist remains available in
+[`docs/release/demo_release.md`](docs/release/demo_release.md).
 
 ### Early prototype
 

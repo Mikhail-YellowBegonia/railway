@@ -1,4 +1,9 @@
-# 进度快照与研讨台账（计划层：以车厢为中心 + POI + 调度计划）
+# 历史进度快照与研讨台账（计划层：以车厢为中心 + POI + 调度计划）
+
+> **重要：本文不再是当前维护入口。** Demo 已冻结；当前架构和维护计划以
+> [`docs/architecture/current.md`](architecture/current.md) 与
+> [`docs/maintenance_plan.md`](maintenance_plan.md) 为准。本文只保留历史研讨、
+> 决策证据和阶段记录，新任务不要追加到这里。
 
 > 本文是计划层历史进度快照。原型到 demo 的总账已归档至
 > `docs/archive/roadmap-prototype-to-demo.md`；post-demo 工作见
@@ -77,10 +82,10 @@ Loop/One-shot 修改在列车行驶时会先安全暂停计划，不再只报 �
 选中条目会在地图显示有方向箭头的固定路线、条目结束位置/方向三角形，以及 reverse 的 R、
 goto-couple 的 C、wait-couple 的 W 标记。BUILD 模式新增 `V` 切换 Node/Edge ID 调试显示。
 
-**2026-09-24 A0.4 第一切片已落地**：新增 `model/train_control.py`，明确列车运行期控制权
-四态：`plan` / `plan_paused` / `manual_takeover` / `none`。普通右键和手动 K 连挂保留为
-显式临时接管，不交割、不删除车厢上的计划；计划调度器继续负责计划租约失效。新增控制权
-纯模型回归，完整回归 **31/31** 通过。
+**2026-09-24 A0.4 第一切片已落地（历史记录）**：曾新增
+`model/train_control.py`，明确列车运行期控制权四态，并保留普通右键和手动 K 连挂作为
+显式临时接管。该决策已由 2026-10-10 当前维护切片 supersede；现行控制权只有
+`plan` / `plan_paused` / `none`，右键/K/R 直接入口已移除。
 
 **2026-10-09 连挂后重复 edge / 转向架跳变修复并人工验收**：日志确认寻路结果正确，
 错误来自 occupied 窗口保留的整边余量在折返后落到真实车头前方，与新 route 重复持有同一

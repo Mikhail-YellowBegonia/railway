@@ -1,12 +1,12 @@
 """原地折返回归：列车逻辑首尾互换，车厢物理姿态保持。
 
-2026-09 用户规格（临时追加功能 1）：
+2026-09 历史规格（当前仅保留模型/计划能力）：
 - **任意位置**可调用（不限死端），但**仍要求车身所在段无道岔**
   （`connection_count() >= 3` 的节点）——车身跨分歧点时镜像会把分歧边一起带上
   （Step3 死循环 bug 同源），直接拒绝并返回 False。
 - 列车逻辑方向与车厢物理方向分离：`consist` 列表反转，每节
   `Wagon.orientation` 同步翻转；按 wagon_id 观察的世界位置与物理朝向不变。
-- 场景一 = 玩家手动折返（PLAY 模式选中停放列车按 R）；
+- 场景一旧为玩家手动折返；当前 PLAY `R` 仅验证“不产生直接控制”；
   场景二 = 指令要求折返（`_do_auto_reversal` 折返标记消费，另见 test_dispatch）。
 
 覆盖：① 单边中部掉头：逻辑顺序反转 + 物理位置/朝向不变 + route 清空；
@@ -156,18 +156,20 @@ try:
         remaining_to_goal=0.0, v=0.0, consist=Consist(wagons=w3())),
         gnet, RealisticElectric())
     tK.kinematics = tK._build_kinematics()
-    gl.trains = [tK]
+    gl.replace_trains([tK])
     gl.active_train = tK
     gl.editor.set_mode(EditMode.PLAY)
 
     def press_r():
         gl._handle_event(pygame.event.Event(pygame.KEYDOWN, {"key": pygame.K_r}))
 
+    direction_before = tK.current_direction()
     press_r()
-    assert tK.current_direction() == -1, "R 键应让停放列车折返"
-    print("✅ R 键：PLAY 模式选中停放列车按 R → 原地折返")
+    assert tK.current_direction() == direction_before, \
+        "PLAY R 不应直接折返；折返只能由调度计划驱动"
+    print("✅ R 键边界：PLAY 模式不直接折返，计划 reverse 仍由模型/调度执行")
 
-    # 行驶中按 R → 拒绝（方向保持）
+    # 行驶中按 R 同样不得改变方向。
     tK.controller = BrakingController(tK.physics, tK.state.consist)
     d_before = tK.current_direction()
     press_r()
@@ -179,4 +181,4 @@ finally:
         os.remove(save)
     pygame.quit()
 
-print("\n✅ 全部原地折返（逻辑换向 / 车厢物理朝向保持 / 道岔拒绝 / R 键）回归通过")
+print("\n✅ 全部原地折返（模型/计划逻辑换向 / 车厢物理朝向保持 / PLAY R 边界）回归通过")

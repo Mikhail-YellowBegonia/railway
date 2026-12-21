@@ -1,4 +1,8 @@
-# 路径级调度计划（**方向已定 Q21；实施路线待 Q22 问卷后出新 roadmap**）
+# 历史研讨：路径级调度计划（方向已定 Q21）
+
+> 本文是历史研讨稿，不是当前实施计划。当前维护顺序见
+> [`docs/maintenance_plan.md`](maintenance_plan.md)，当前架构见
+> [`docs/architecture/current.md`](architecture/current.md)。
 
 > **性质**：用户 2026-09-10 提出的**根本性架构调整**。**方向已拍板**（见 §4.1：
 > 锚点级 + 部分控制点；锚点是目标条目的"路径限定"、比目标级低一层；拒绝编辑被引用要素）。
@@ -6,7 +10,7 @@
 > ⑤ **Q22 关键问卷（5 问）** ⑥ 推进顺序。
 > ⏳ **在 Q22 答完、新 roadmap 产出之前：不写实现代码。**
 > 相关：`docs/wagon_centric_data.md`（计划层机制 Q13~Q17）、`docs/poi.md`（锚点/路段）、
-> `docs/research_pxpatch.md`（外部调研）、`docs/roadmap.md` #7/#9。
+> `docs/research_pxpatch.md`（外部调研）及历史 roadmap 记录。
 
 > **2026-09-15 后续实施修正**：本稿记录的 Q21/Q22 裁决仍有效，但当时的"锚点解析后
 > 得到 route"不能再被解读为执行期持续以 Dijkstra 补全。权威实施口径已转入

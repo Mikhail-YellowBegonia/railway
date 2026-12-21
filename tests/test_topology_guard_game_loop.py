@@ -52,7 +52,7 @@ try:
     train.state.consist.wagons[0].plan = Plan([PlanItem.goto(
         (e1, 0.75, 1), fixed_route=FixedRoute(((e1, 1),), 0.0, 25.0),
     )])
-    game.trains = [train]
+    game.replace_trains([train])
 
     # ① 待走路线可切；route / goal / FixedRoute 同步指向子边。
     mid = game._split_edge_with_guard(e1, 0.5)

@@ -1,7 +1,12 @@
-# Next roadmap: post-demo stabilization and feature work
+# Historical roadmap: post-demo stabilization and feature work
 
-The prototype-to-demo roadmap is complete and archived. Work now starts with A0
-architecture stabilization, followed by the six candidate feature directions below.
+> This document is retained as a record of the earlier post-demo proposal.
+> The active plan is now [`docs/maintenance_plan.md`](maintenance_plan.md), and
+> the active architecture baseline is [`docs/architecture/current.md`](architecture/current.md).
+
+The prototype-to-demo roadmap is complete and archived. The proposal below is
+superseded by the maintenance plan, which adds the frozen baseline, explicit
+refactoring gates, documentation cleanup, and layered testing requirements.
 
 ## A0 — architecture stabilization
 

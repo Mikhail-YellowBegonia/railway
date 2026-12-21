@@ -6,9 +6,9 @@ import os
 import pygame
 
 from model.rail_network import RailNetwork
-from model.geojson_loader import load_geojson, load_pois, load_signals, load_stations
 from model.vec3 import Vec3
-from model.save_service import SaveService, SaveError
+from model.save_service import SaveError
+from application.session_persistence import SessionPersistence
 from view.camera import Camera
 from view.gui_layer import GameGUI
 from view.renderer import Renderer
@@ -20,7 +20,15 @@ from controller.ui_state import (
     action_hints,
 )
 from controller.action_router import action_for_key
-from model.train_control import TrainControlAuthority
+from application.commands import (
+    ClearPlan,
+    MovePlanItem,
+    RemovePlanItem,
+    SpawnTrainAtDepot,
+    TogglePlanRepeat,
+    ToggleTrainControl,
+)
+from application.game_session import GameSession
 
 WINDOW_W = 1024
 WINDOW_H = 768
@@ -31,6 +39,73 @@ PAN_BUTTONS_IDLE = {1, 2, 3}
 PAN_BUTTONS_OTHER = {2}
 
 class GameLoop:
+    @property
+    def session(self) -> GameSession:
+        return self._session
+
+    @property
+    def network(self):
+        session = getattr(self, "_session", None)
+        return session.network if session is not None else self._network
+
+    @network.setter
+    def network(self, value) -> None:
+        if getattr(self, "_session", None) is not None:
+            raise AttributeError("network is owned by GameSession; use replace_world()")
+        self._network = value
+
+    @property
+    def signals(self):
+        session = getattr(self, "_session", None)
+        return session.signals if session is not None else self._signals
+
+    @signals.setter
+    def signals(self, value) -> None:
+        if getattr(self, "_session", None) is not None:
+            raise AttributeError("signals are owned by GameSession; use replace_world()")
+        self._signals = value
+
+    @property
+    def pois(self):
+        session = getattr(self, "_session", None)
+        return session.pois if session is not None else self._pois
+
+    @pois.setter
+    def pois(self, value) -> None:
+        if getattr(self, "_session", None) is not None:
+            raise AttributeError("POIs are owned by GameSession; use replace_world()")
+        self._pois = value
+
+    @property
+    def stations(self):
+        session = getattr(self, "_session", None)
+        return session.stations if session is not None else self._stations
+
+    @stations.setter
+    def stations(self, value) -> None:
+        if getattr(self, "_session", None) is not None:
+            raise AttributeError("stations are owned by GameSession; use replace_world()")
+        self._stations = value
+
+    @property
+    def trains(self):
+        session = getattr(self, "_session", None)
+        return session.trains if session is not None else self._trains
+
+    @trains.setter
+    def trains(self, value) -> None:
+        if getattr(self, "_session", None) is not None:
+            raise AttributeError("trains are owned by GameSession; use replace_trains()")
+        self._trains = value
+
+    @property
+    def save_service(self):
+        return self.persistence.save_service
+
+    @property
+    def save_name(self) -> str:
+        return self.persistence.save_name
+
     def __init__(self, geo_path: str) -> None:
         pygame.init()
         self.surface = pygame.display.set_mode((WINDOW_W, WINDOW_H), pygame.RESIZABLE)
@@ -43,33 +118,20 @@ class GameLoop:
         # A0.1: keep the legacy default path, but route all writes through the
         # named-save/atomic-write boundary.  Tests may still override SAVE_PATH.
         save_path = os.path.abspath(SAVE_PATH)
-        self.save_service = SaveService(os.path.dirname(save_path) or ".")
-        self.save_name = os.path.basename(save_path)
-        # 优先加载固定存档，不存在则加载传入的默认地图
+        self.persistence = SessionPersistence(save_path)
+        loaded_world = self.persistence.load(geo_path)
+        self.network = loaded_world.network
+        self.signals = loaded_world.signals
+        self.pois = loaded_world.pois
+        self.stations = loaded_world.stations
         if os.path.exists(SAVE_PATH):
-            self.network = load_geojson(SAVE_PATH)
             print(f"已加载存档 {SAVE_PATH}（{len(self.network.edges)} 条边）")
-            self.signals = load_signals(SAVE_PATH, self.network)
-            self.pois = load_pois(SAVE_PATH, self.network)
-            self.stations = load_stations(SAVE_PATH, self.pois)
-        else:
-            self.network = load_geojson(geo_path)
-            from model.signal import SignalTable
-            self.signals = SignalTable()
-            from model.poi import POITable
-            self.pois = POITable()
-            from model.poi import StationTable
-            self.stations = StationTable()
         self.editor = Editor(
             self.network,
             self._split_edge_with_guard,
             self._can_split_edge_with_guard,
         )
         self.running = True
-
-        # roadmap #2 会话持久化：列车列表在下方（trains 声明处）初始化，因为
-        # 反查需要 network 就绪。这里先留个占位标记，实际加载见 __init__ 末尾。
-        self._loaded_trains: list["TrainEntity"] | None = None
 
         # Step 3：固定闭塞管理（block 划分 + 占用推导信号颜色，每帧 rebuild，
         # 见 model/block.py 顶部关于重算频率的说明）
@@ -106,7 +168,6 @@ class GameLoop:
 
         # PLAY 模式状态
         self.train_path = None                     # 当前可视化路径（焦点列车）
-        self.train_path_virtual_points = []        # 寻路虚拟节点位置（调试用）
 
         # 放置列车的两步流程
         self.train_placement_node_id = None        # 第一步：选中的放置节点
@@ -116,10 +177,21 @@ class GameLoop:
         self.consist_builder = None
 
         # 列车列表 + 焦点（E 阶段）
-        # roadmap #2 会话持久化：从存档还原列车（含行驶中列车的 route/goal/剩余
-        # 距离），并重建 split_sibling 互指（解挂两段共享边的信号豁免）。旧存档
-        # 无 "trains" 字段 → 空列表。
-        self.trains: list["TrainEntity"] = self._load_saved_trains()
+        # All restored objects share the network assembled by SessionPersistence.
+        self.trains: list["TrainEntity"] = loaded_world.trains
+        if self.trains:
+            print(f"已还原 {len(self.trains)} 列列车")
+        self._session = GameSession(
+            network=self.network,
+            signals=self.signals,
+            pois=self.pois,
+            stations=self.stations,
+            trains=self.trains,
+            block_manager=self.block_manager,
+            dispatcher=self.dispatcher,
+            plan_dispatcher=self.plan_dispatcher,
+        )
+        self.plan_editor.bind_dispatch(self.session.dispatch)
         self.active_train: "TrainEntity | None" = None
         self.train_v_target: float = 0.0           # 焦点列车的巡航速度（m/s）
         self.inspect_train: "TrainEntity | None" = None  # 编组面板目标（I 键切换）
@@ -135,43 +207,44 @@ class GameLoop:
         # self.signals（DirectedEdge -> SignalState 旁挂表）已在上方加载
         # 网络时同步初始化/还原，不在这里重复创建。
 
-    def _load_saved_trains(self) -> list["TrainEntity"]:
-        """从存档还原列车（roadmap #2 会话持久化，见 docs/session_persistence.md）。
+    def replace_world(self, network, signals, pois, stations, trains) -> None:
+        """Install a loaded world and synchronize all adapter references once."""
+        self.session.replace_world(
+            network=network,
+            signals=signals,
+            pois=pois,
+            stations=stations,
+            trains=trains,
+        )
+        self.plan_editor.cancel()
+        self.poi_editor.reset_draft()
+        self.editor.network = network
+        self.plan_editor.network = network
+        self.plan_editor.passable_fn = signals.passable_topology_only
+        self.poi_editor.network = network
+        self.poi_editor.pois = pois
+        self.poi_editor.stations = stations
+        self.active_train = None
+        self.inspect_train = None
+        self._hovered_coupler = None
+        self.train_path = None
 
-        在 __init__ 里、network 就绪后调用。旧存档无 "trains" 字段 → 空列表。
-        还原后重建 split_sibling 互指（解挂两段共享边的信号豁免）。
-        """
-        if not os.path.exists(SAVE_PATH):
-            return []
-        from model.geojson_loader import load_trains
-        from model.session import rebuild_split_siblings, rebuild_couple_partners
-        trains = load_trains(SAVE_PATH, self.network)
-        rebuild_split_siblings(trains)
-        # 连挂驶向配对按 goal 几何一次性重建（运行时引用不落盘；否则重载后
-        # 带连挂指令的 holding 车无豁免、永久卡在信号前，2026-09 bug2 现场）
-        rebuild_couple_partners(trains, self.network)
-        if trains:
-            print(f"已还原 {len(trains)} 列列车")
-        return trains
+    def replace_trains(self, trains) -> None:
+        """Install a roster and clear UI references that no longer belong to it."""
+        self.session.replace_trains(trains)
+        if self.active_train not in trains:
+            self.active_train = None
+        if self.inspect_train not in trains:
+            self.inspect_train = None
+        if self._hovered_coupler is not None and self._hovered_coupler[0] not in trains:
+            self._hovered_coupler = None
 
     def save_session(self, name: str | None = None) -> str:
         """Save the complete current session atomically and return its path."""
-        from model.geojson_writer import write_geojson
-
-        save_name = name or self.save_name
-        self.save_service.atomic_write(
-            save_name,
-            lambda path: write_geojson(
-                self.editor.network, path,
-                signals=self.signals, trains=self.trains,
-                pois=self.pois, stations=self.stations,
-            ),
-        )
-        self.save_name = self.save_service.path_for(save_name).name
-        return str(self.save_service.path_for(save_name))
+        return self.persistence.save(self.session, name)
 
     def save_session_as(self, name: str) -> str:
-        """Save under a new named slot without changing the loaded world."""
+        """Save under a new slot without changing the world; select that slot."""
         return self.save_session(name)
 
     def run(self) -> None:
@@ -186,22 +259,13 @@ class GameLoop:
             # 在 tick 内直接 no-op，信号前等待的列车也在 tick 内尝试续约恢复）
             dt = self.clock.get_time() / 1000.0
 
-            # 停车事件自动连挂（docs/consist_ui.md §5.2，2026-09 定稿）：先记录
-            # 本帧开始时正在行驶的列车，tick 后凡是从"行驶中"变"停放"的列车，
-            # 触发一次自动连挂扫描（停在别的停放列车端头车钩 1m 内且同向即挂）。
-            # 已停放许久的列车不在 moving_before 里，不会被反复扫描。
-            moving_before = {id(t) for t in self.trains if t.is_moving()}
-            for t in self.trains:
-                if not (self.plan_editor.active and self.plan_editor.train is t):
-                    self.plan_dispatcher.tick(t, self.trains)
-                self.dispatcher.tick(t, dt, t.v_target, self.trains)
-            self._execute_plan_decouples()
-            just_stopped = [t for t in self.trains
-                            if id(t) in moving_before and t.is_parked()]
-            for t in just_stopped:
-                if t in self.trains:
-                    self.plan_dispatcher.on_arrival(t)
-                    self._auto_couple_on_stop(t)
+            tick_result = self.session.tick(
+                dt,
+                skip_plan_train=(self.plan_editor.train
+                                  if self.plan_editor.active else None),
+            )
+            self._apply_session_events(tick_result)
+            signal_colors = tick_result.signal_colors
 
             # 相机跟随列车
             if self.camera.follow_enabled and self.active_train is not None:
@@ -212,17 +276,6 @@ class GameLoop:
 
             mouse_world = self._mouse_world_pos()
             self.editor.update_hover(mouse_world)
-
-            # 清理 DELETE/合并等网络变更留下的悬空信号引用，再重算 block
-            # （见 model/signal.py::prune_missing 顶部说明——Editor 不知道
-            # SignalTable 的存在，靠这里兜底同步，不侵入 Editor 的删除逻辑）
-            self.signals.prune_missing(self.network)
-            # Step 3：每帧重算 block 划分；Step 4：释放已驶离的预约
-            self.block_manager.rebuild(self.network, self.signals)
-            self.block_manager.tick_reservations(self.trains)
-            signal_colors = self.block_manager.compute_colors(
-                self.trains, self.network, self.signals,
-            )
 
             self.renderer.clear()
             self.renderer.draw_grid()
@@ -277,20 +330,6 @@ class GameLoop:
                     self.renderer.surface, self.camera, self.network,
                     self.renderer._font, None, None, preview_path,
                 )
-                # 绘制虚拟节点（黄色圆圈，调试用）
-                for vpos in self.train_path_virtual_points:
-                    sx, sy = self.camera.world_to_screen(
-                        vpos.x, vpos.y,
-                        self.renderer.surface.get_width(),
-                        self.renderer.surface.get_height()
-                    )
-                    pygame.draw.circle(
-                        self.renderer.surface,
-                        (255, 255, 0),  # 黄色
-                        (int(sx), int(sy)),
-                        6,  # 半径
-                        2,  # 线宽（空心圆）
-                    )
             # 放置虚影：显示所有可能方向的列车预览（半透明灰色）
             if self.train_placement_node_id is not None and self.train_placement_consist is not None:
                 from view.renderer import draw_debug_train
@@ -381,8 +420,8 @@ class GameLoop:
                         f"{hovered_poi.name} · {hovered_poi.kind.value} · "
                         f"{len(hovered_poi.member_ids)} {hovered_poi.member_kind.value}(s) · {action}",
                     )
-            # PLAY 模式：车钩悬停检测 + 高亮 + tooltip（docs/consist_ui.md §4/§5）
-            if self.editor.mode == EditMode.PLAY:
+            # Plan editing uses coupler hover to author couple/decouple actions.
+            if self.editor.mode == EditMode.PLAY and self.plan_editor.active:
                 self._hovered_coupler = self._hit_test_coupler(mouse_world)
                 if self._hovered_coupler is not None:
                     train, kind, key = self._hovered_coupler
@@ -397,13 +436,10 @@ class GameLoop:
                                 self.renderer.surface, self.camera,
                                 couplers[cp_idx], w_s, h_s,
                             )
-                        # 解挂 tooltip：N1+N2 预告（停放可解挂；行驶中提示停车）
+                        # Preview the consist split represented by this plan action.
                         n1 = cp_idx + 1
                         n2 = len(train.state.consist.wagons) - n1
-                        if train.is_parked():
-                            txt = f"解挂 → {n1}+{n2} 节 · K/空格/回车 确认"
-                        else:
-                            txt = f"解挂 → {n1}+{n2} 节 · 请先停车"
+                        txt = f"计划解挂 → {n1}+{n2} 节 · K 添加动作"
                         draw_text_tooltip(
                             self.renderer.surface, self.renderer._font,
                             (mx, my), txt,
@@ -415,21 +451,13 @@ class GameLoop:
                         draw_end_coupler_highlight(
                             self.renderer.surface, self.camera, pos, w_s, h_s,
                         )
-                        # 连挂 tooltip：区分"自己端头"与"可连挂目标"
+                        # Plan couple targets may be this train's endpoint or another train.
                         other_idx = self.trains.index(train) + 1
                         which = "车头" if key == "head" else "车尾"
                         if train is self.active_train:
-                            if self.plan_editor.active:
-                                txt = f"计划连挂 edge 目标（本车{which}）· K 创建 selector"
-                            else:
-                                txt = f"本车{which}（连挂请悬停其它列车端头）"
+                            txt = f"计划连挂 edge 目标（本车{which}）· K 创建 selector"
                         else:
-                            txt = f"连挂目标 #{other_idx}（{which}）· K 确认"
-                            if not train.is_parked():
-                                txt += " · 对方未停车"
-                            elif self.active_train is not None and \
-                                    not self.active_train.is_parked():
-                                txt += " · 请先停车再连挂"
+                            txt = f"计划连挂目标 #{other_idx}（{which}）· K 创建动作"
                         draw_text_tooltip(
                             self.renderer.surface, self.renderer._font,
                             (mx, my), txt,
@@ -694,7 +722,7 @@ class GameLoop:
         if kind == "internal":
             self._notify_result(*self.plan_editor.append_decouple(int(end) + 1))
         elif target is self.active_train:
-            from controller.coupling import end_coupler_pos
+            from model.coupling import end_coupler_pos
             _position, edge_id, target_t = end_coupler_pos(
                 target, "head" if end == "head" else "tail",
             )
@@ -804,12 +832,15 @@ class GameLoop:
         self.schedule_selected_index = min(self.schedule_selected_index, len(winner.plan.items) - 1)
         return winner, winner.plan.items[self.schedule_selected_index]
 
-    def _prepare_schedule_mutation(self, train) -> None:
-        """Pause safely before mutating the active plan from the schedule UI."""
-        if not train.is_parked() or train.plan_execution is not None:
-            self.plan_dispatcher.set_paused(train, True)
+    def _dispatch_schedule_command(self, command):
+        """Dispatch one schedule mutation and project pause feedback to the UI."""
+        result = self.session.dispatch(command)
+        if result.paused:
             self.train_v_target = 0.0
             self._notify("计划已暂停，可安全修改调度计划")
+        if not result.ok:
+            self._notify(result.message, FeedbackLevel.WARNING)
+        return result
 
     def _move_schedule_item(self, delta: int) -> None:
         train = self.active_train
@@ -817,18 +848,16 @@ class GameLoop:
         if winner is None or winner.plan is None or item is None:
             self._notify("没有可重排的计划条目", FeedbackLevel.WARNING)
             return
-        self._prepare_schedule_mutation(train)
         old = self.schedule_selected_index
         new = old + delta
         if not (0 <= new < len(winner.plan.items)):
             return
-        winner.plan.items[old], winner.plan.items[new] = winner.plan.items[new], winner.plan.items[old]
-        if winner.plan.pointer == old:
-            winner.plan.pointer = new
-        elif winner.plan.pointer == new:
-            winner.plan.pointer = old
-        winner.plan.loop_route = None
-        self.schedule_selected_index = new
+        result = self._dispatch_schedule_command(
+            MovePlanItem(train, winner, old, delta),
+        )
+        if not result.ok:
+            return
+        self.schedule_selected_index = result.item_index or 0
         self._refresh_schedule_overlay()
 
     def _delete_schedule_item(self) -> None:
@@ -837,8 +866,11 @@ class GameLoop:
         if winner is None or winner.plan is None or item is None:
             self._notify("没有可删除的计划条目", FeedbackLevel.WARNING)
             return
-        self._prepare_schedule_mutation(train)
-        winner.plan.remove_at(self.schedule_selected_index)
+        result = self._dispatch_schedule_command(
+            RemovePlanItem(train, winner, self.schedule_selected_index),
+        )
+        if not result.ok:
+            return
         self.schedule_selected_index = max(0, self.schedule_selected_index - 1)
         self._refresh_schedule_overlay()
 
@@ -848,9 +880,9 @@ class GameLoop:
         if winner is None or winner.plan is None:
             self._notify("当前没有调度计划", FeedbackLevel.WARNING)
             return
-        self._prepare_schedule_mutation(train)
-        winner.plan.repeat = not winner.plan.repeat
-        winner.plan._clamped_pointer()
+        result = self._dispatch_schedule_command(TogglePlanRepeat(train, winner))
+        if not result.ok:
+            return
         self._refresh_schedule_overlay()
 
     def _delete_schedule(self) -> None:
@@ -859,8 +891,9 @@ class GameLoop:
         if winner is None or winner.plan is None:
             self._notify("当前没有调度计划", FeedbackLevel.WARNING)
             return
-        self._prepare_schedule_mutation(train)
-        winner.plan = None
+        result = self._dispatch_schedule_command(ClearPlan(train, winner))
+        if not result.ok:
+            return
         self.schedule_selected_index = 0
         self._refresh_schedule_overlay()
 
@@ -1182,9 +1215,9 @@ class GameLoop:
                     ok, message = self.plan_editor.append_decouple(int(end) + 1)
                     self._notify_result(ok, message)
                 elif target is self.active_train:
-                    # PLAY 手动连挂仍保护本车端头；计划编辑中则只取它所在
-                    # edge（以及编辑器推导出的进入方向），不绑定当前车厢。
-                    from controller.coupling import end_coupler_pos
+                    # 计划编辑中只取本车端头所在 edge（以及编辑器推导出的
+                    # 进入方向），不绑定当前车厢。
+                    from model.coupling import end_coupler_pos
                     _position, edge_id, target_t = end_coupler_pos(
                         target, "head" if end == "head" else "tail",
                     )
@@ -1221,7 +1254,7 @@ class GameLoop:
                     self._notify("PLAY 模式：关闭")
             else:
                 if self._change_mode(EditMode.PLAY):
-                    self._notify("PLAY 模式：开启（左键选中列车/放置，右键下达指令）")
+                    self._notify("PLAY 模式：开启（左键选中列车/放置，P 编辑调度计划）")
         elif event.key == pygame.K_b:
             self._change_mode(EditMode.BUILD)
         elif event.key == pygame.K_d:
@@ -1304,67 +1337,13 @@ class GameLoop:
             self.camera.follow_enabled = not self.camera.follow_enabled
             status = "开启" if self.camera.follow_enabled else "关闭"
             print(f"相机跟随: {status}")
-        elif event.key == pygame.K_k or event.key == pygame.K_KP_ENTER \
-                or event.key == pygame.K_RETURN:
-            # 编组操作确认键（docs/consist_ui.md §4/§5，2026-09 定稿）：
-            #   K / 空格 / 回车 = 悬停内部车钩 → 解挂确认；
-            #   K（仅 K）        = 悬停其它列车端头车钩 → 连挂确认。
-            # 空格/回车只在"悬停内部车钩"时有编组语义，其余情况退回既有行为
-            # （空格 = 紧急停止，回车 = 无操作），避免占用常用键。
-            if self._hovered_coupler is not None:
-                train, kind, key = self._hovered_coupler
-                if kind == "internal":
-                    self._decouple_at_hovered(train, int(key))
-                elif event.key == pygame.K_k:
-                    self._couple_to_hovered(train, key)
-            elif event.key == pygame.K_k and self.editor.mode == EditMode.PLAY:
-                print("PLAY: 悬停列车内部车钩按 K 解挂，悬停其它列车端头车钩按 K 连挂")
-        elif event.key == pygame.K_r:
-            # R 键（PLAY 模式）：选中列车原地折返——互换列车逻辑首尾，保持
-            # 每节车厢物理姿态；要求列车停放并完整位于 strict simple_segment。
-            # 2026-09 用户要求（服务"玩家手动要求列车折返"场景）。
-            if self.editor.mode != EditMode.PLAY:
-                print("PLAY: R 折返只在 PLAY 模式可用（P 键进入）")
-            elif self.active_train is None:
-                print("PLAY: 未选中列车，左键先选中再按 R 折返")
-            elif self.active_train.is_moving():
-                print("PLAY: 请先让列车完全停车（空格急停）再按 R 折返")
-            else:
-                t = self.active_train
-                if t.reverse_in_place():
-                    print(f"PLAY: 列车 #{self.trains.index(t)+1} 已原地折返"
-                          f"（逻辑首尾互换，车厢物理朝向保持）")
-                # 失败原因由 reverse_in_place 打印（跨道岔等）
         elif event.key == pygame.K_SPACE:
-            # 空格键：PLAY 模式且悬停内部车钩(停放) = 解挂确认；否则，有计划的
-            # 列车切换自动驾驶暂停，无计划列车执行紧急停止。
-            # （行驶中按空格仍应能紧急停车，不能被悬停语义吞掉；非 PLAY 模式
-            # 残留的 _hovered_coupler 不应占用空格，避免 BUILD 里误吞急停）
-            if (self.editor.mode == EditMode.PLAY
-                    and self._hovered_coupler is not None):
-                train, kind, key = self._hovered_coupler
-                if kind == "internal" and train.is_parked():
-                    self._decouple_at_hovered(train, int(key))
-                    return
+            # Space only toggles the selected train's schedule control state.
             if self.active_train is not None:
                 train = self.active_train
-                winner = train.state.consist.control_winner()
-                has_plan = winner is not None and winner.plan is not None
-                if has_plan:
-                    paused = not train.plan_paused
-                    self.plan_dispatcher.set_paused(train, paused)
-                    if paused:
-                        self.train_v_target = 0.0
-                        print("计划自动驾驶已暂停；再次按空格继续")
-                    else:
-                        from model.plan_dispatch import PLAN_CRUISE_SPEED
-                        self.train_v_target = PLAN_CRUISE_SPEED
-                        print("计划自动驾驶继续")
-                else:
-                    train.emergency_stop()
-                    train.control_authority = TrainControlAuthority.NONE
-                    self.train_v_target = 0.0
-                    print("列车紧急停止")
+                result = self.session.dispatch(ToggleTrainControl(train))
+                self.train_v_target = result.cruise_speed
+                print(result.message)
     def _handle_mouse_down(self, event: pygame.event.Event) -> None:
         # 滚轮先处理（不参与平移逻辑）
         if event.button in (4, 5):
@@ -1380,16 +1359,13 @@ class GameLoop:
             self.editor.handle_cancel()
             return
 
-        # PLAY 模式：左键=选择/放置，右键=下达寻路指令；两者都不触发平移
+        # PLAY 模式：左键=选择/放置。计划编辑期间左键选择计划目标。
         if self.editor.mode == EditMode.PLAY:
             if event.button == 1:
                 if self.plan_editor.active:
                     self._plan_editor_click(self._mouse_world_pos())
                     return
                 self._play_left_click(self._mouse_world_pos())
-                return
-            if event.button == 3:
-                self._play_right_click(self._mouse_world_pos())
                 return
 
         # SIGNAL 模式：左键=放置/切换信号，不触发平移
@@ -1525,195 +1501,27 @@ class GameLoop:
             return
         self._notify("计划编辑错误：请点击节点或轨道", FeedbackLevel.WARNING)
 
-    def _execute_plan_decouples(self) -> None:
-        """在列车 tick 遍历结束后原子执行计划解挂，避免迭代中修改列表。"""
-        for action in self.plan_dispatcher.take_decouple_actions():
-            train = action.train
-            if train not in self.trains:
-                continue
-            current = action.plan.current()
-            if (current is not action.item
-                    or train.state.consist.control_winner() is not action.winner):
-                train.plan_execution = None
-                continue
-            try:
-                front, rear = train.decouple_at(action.after - 1)
-            except (RuntimeError, ValueError) as exc:
-                train.plan_execution = None
-                print(f"计划解挂失败：{exc}")
-                continue
-            action.plan.advance()
-            front.plan_execution = None
-            rear.plan_execution = None
-            idx = self.trains.index(train)
-            self.trains[idx:idx + 1] = [front, rear]
-            if self.active_train is train:
-                self.active_train = front if action.winner in front.state.consist.wagons else rear
+    def _apply_session_events(self, tick_result) -> None:
+        """Apply UI-only consequences of session-owned consist events."""
+        for event in tick_result.decoupled:
+            if self.active_train is event.train:
+                self.active_train = (
+                    event.front
+                    if event.winner in event.front.state.consist.wagons
+                    else event.rear
+                )
             print(
-                f"计划解挂：从车头后第 {action.after} 位切开，"
-                f"{len(front.state.consist.wagons)}+{len(rear.state.consist.wagons)} 节"
+                f"计划解挂：从车头后第 {event.after} 位切开，"
+                f"{len(event.front.state.consist.wagons)}+"
+                f"{len(event.rear.state.consist.wagons)} 节"
             )
-
-    def _decouple_at_hovered(self, train: "TrainEntity", coupler_idx: int) -> None:
-        """解挂确认（docs/consist_ui.md §4）：悬停内部车钩 + K/空格/回车。
-
-        只处理停放列车；行驶中提示先停车（保持现状不执行）。
-        """
-        if self.editor.mode != EditMode.PLAY:
-            return
-        if not train.is_parked():
-            print("PLAY: 请先停车再解挂（空格键）")
-            return
-        try:
-            front, rear = train.decouple_at(coupler_idx)
-        except Exception as e:
-            print(f"PLAY: 解挂失败 — {e}")
-            return
-        idx = self.trains.index(train)
-        self.trains[idx:idx+1] = [front, rear]
-        self.active_train = front
-        self.train_path = None
-        self.inspect_train = None
-        self._hovered_coupler = None
-        fn, rn = len(front.state.consist.wagons), len(rear.state.consist.wagons)
-        print(f"PLAY: Decouple #{idx+1} | {fn+rn}→{fn}+{rn}")
-        # 单节无动力提示（docs/consist_ui.md §4.2：允许 + 提示）
-        for label, seg in (("前段", front), ("后段", rear)):
-            if len(seg.state.consist.wagons) == 1 \
-                    and not seg.state.consist.wagons[0].is_powered:
-                print(f"PLAY: 提示 {label} 为单节无动力车厢，无法自行行驶")
-
-    def _couple_to_hovered(self, target_train: "TrainEntity", target_end: str) -> None:
-        """K 键手动连挂确认（docs/consist_ui.md §5）：悬停其它列车端头车钩 + K。
-
-        三情形（§5.2，就近对接语义，2026-09 用户拍板；2026-09 bug1 放宽门槛）：
-        - 已贴住（<1m、端头共线、双停）→ 立即 couple；
-        - 可前进驶向对接（目标任一暴露端在 A 车头前方且未超护栏距离）→
-          下达驶向指令（可达性由寻路判定，允许隔弧/隔节点/
-          隔岔路的远距驶向），停车事件自动连挂接管（§5.2/§9-4 定稿）；
-        - 其余（已越过目标需倒车 / 逆行对顶 / 未停）→ 提示，不下达。
-        K 键与右键吸附车钩**语义等价**（§9 定稿），目标端 head/tail 都接受——
-        具体能否对接由 drive_couple_goal 的宽松栅栏 + 寻路统一决定，不再区分端头。
-        """
-        if self.editor.mode != EditMode.PLAY:
-            return
-        front = self.active_train
-        if front is None:
-            print("PLAY: 未选中列车，左键先选中或放置")
-            return
-        if target_train is front:
-            print("PLAY: 悬停的是本车端头，请悬停其它列车的端头再按 K")
-            return
-
-        from controller.coupling import try_couple_to, drive_couple_goal, head_hook_offset
-
-        # 情形 1：已贴住 → 立即连挂。悬停端只是玩家"意图"，但贴住可能是另一端
-        # （例如解挂后两段紧贴，玩家悬停任意端都该能撤销解挂）。两端都试一次，
-        # 任一贴住（<1m 且接触端切线一致）即连挂——修复"显然可连却被提示方向
-        # 不对"的 bug（2026-09：旧实现只试悬停端，另一端贴住时误落 drive 分支）。
-        match = try_couple_to(front, target_train, target_end)
-        if match is None and target_end == "head":
-            match = try_couple_to(front, target_train, "tail")
-        elif match is None:
-            match = try_couple_to(front, target_train, "head")
-        if match is not None:
-            self._merge_couple(match)
-            return
-
-        # 情形 2/3：未贴住 → 驶向连挂判定（仅前进驶向，无倒车）
-        if not front.is_parked():
-            print("PLAY: 请先停车再连挂（空格键），或右键下达行驶指令")
-            return
-        if not target_train.is_parked():
-            print("PLAY: 对方列车未停车，无法连挂")
-            return
-
-        goal = drive_couple_goal(front, target_train)
-        if goal is None:
-            print(f"PLAY: 无法连挂——目标列车没有位于本车前进方向内的可用端头"
-                  f"（相距过远或已越过目标时先手动调整位置，"
-                  f"本版本不支持倒车连挂）")
-            return
-        _edge_id, _t = goal
-        # stop_before = 本车车钩与头转向架的间距：停车点是头转向架，但连挂要让
-        # **车钩** 停在对方尾钩处，须提前该距离停车（_apply_route_result 说明）。
-        self._issue_goal_order(front, _edge_id, _t,
-                               f"连挂 #{self.trains.index(target_train)+1} 端头",
-                               stop_before_m=head_hook_offset(front),
-                               goal_direction=front.current_direction(),
-                               ignore_signals=True)
-        # 信号豁免（docs/consist_ui.md §5.5）：驶向连挂目标时，调度层对本车
-        # 全放行（dispatch._resolve_couple_target → 调车分支），允许开进对方
-        # 占用的受保护区间甚至逆单向；授权仍 clamp 在目标尾钩（stop_before +
-        # update 的 min(remaining, authority) 保证不压线）。
-        front.couple_approach_partner = target_train
-        print(f"PLAY: 已下达驶向 #{self.trains.index(target_train)+1} "
-              f"端头指令，到位后自动连挂")
-
-    def _auto_couple_on_stop(self, stopped: "TrainEntity") -> None:
-        """停车事件自动连挂（docs/consist_ui.md §5.2/§9-4，2026-09 定稿）。
-
-        在 run() 每帧检测到某列车刚由行驶变停放时调用一次：扫描全部其它
-        停放列车，端头车钩 <1m 且共线即自动 couple（距离最近优先）。普通
-        右键寻路只要停在别的列车端头车钩旁就会自动挂上，无需再按 K。
-        """
-        from controller.coupling import find_couple_pair
-        match = find_couple_pair(stopped, self.trains)
-        if match is not None:
-            self._merge_couple(match, auto=True)
-
-    def _merge_couple(self, match, auto: bool = False) -> None:
-        """执行 CoupleMatch 并更新 trains 列表（手动/自动共用）。"""
-        merged_head, merged_rear, dist = match.merged_head, match.merged_rear, match.pair_dist
-        if merged_head not in self.trains or merged_rear not in self.trains:
-            return  # 已被其它连挂消耗
-        label = f"#{self.trains.index(merged_head)+1}+#{self.trains.index(merged_rear)+1}"
-        participant_wagon_groups = tuple(
-            {wagon.wagon_id for wagon in train.state.consist.wagons}
-            for train in (merged_head, merged_rear)
-        )
-        control_wagons = [
-            wagon
-            for participant in (merged_head, merged_rear)
-            for wagon in participant.state.consist.wagons
-            if wagon.have_control
-        ]
-        future_winner = min(
-            control_wagons, key=lambda wagon: (-wagon.priority, wagon.wagon_id),
-            default=None,
-        )
-        expected_target_wagon_id = next(
-            (
-                execution.target_wagon_id
-                for participant in (merged_head, merged_rear)
-                if (execution := getattr(participant, "plan_execution", None)) is not None
-                and future_winner is not None
-                and execution.wagon_id == future_winner.wagon_id
-            ),
-            None,
-        )
-        if match.reverse_head and not merged_head.reverse_for_coupling():
-            print("PLAY: 连挂失败，前段无法完成逻辑方向归一化")
-            return
-        if match.reverse_rear and not merged_rear.reverse_for_coupling():
-            if match.reverse_head:
-                merged_head.reverse_for_coupling()
-            print("PLAY: 连挂失败，后段无法完成逻辑方向归一化")
-            return
-        new_train = merged_head.couple_with(merged_rear)
-        self.trains.remove(merged_head)
-        self.trains.remove(merged_rear)
-        self.trains.append(new_train)
-        self.plan_dispatcher.on_coupled(
-            new_train, participant_wagon_groups, expected_target_wagon_id,
-        )
-        self.active_train = new_train
-        self.train_path = None
-        self.inspect_train = None
-        self._hovered_coupler = None
-        n = len(new_train.state.consist.wagons)
-        tag = "自动" if auto else "手动"
-        print(f"PLAY: Couple {tag} {label} → {n} 节")
+        for event in tick_result.coupled:
+            self.active_train = event.new_train
+            self.train_path = None
+            self.inspect_train = None
+            self._hovered_coupler = None
+            n = len(event.new_train.state.consist.wagons)
+            print(f"PLAY: Couple 自动 → {n} 节")
 
     def _hit_test_train(self, world_pos: Vec3) -> "TrainEntity | None":
         """返回点击命中的列车，未命中返回 None。判定：任意 wagon 中心 < 5m。"""
@@ -1743,58 +1551,9 @@ class GameLoop:
             self._hovered_coupler = None
         print(f"PLAY: 已删除列车 #{idx}")
 
-    def _train_locked_edges(self) -> set[int]:
-        """所有列车当前占用（occupied）或已预约/待走（route）的 edge_id 集合。"""
-        locked: set[int] = set()
-        for t in self.trains:
-            locked |= {eid for eid, _d in t.state.occupancy.occupied}
-            locked |= {eid for eid, _d in t.state.occupancy.route}
-        return locked
-
-    def _plan_items(self):
-        """枚举当前车厢持有的计划条目（P4 预留；P3b 接线后自然生效）。"""
-        for train in self.trains:
-            for wagon in train.state.consist.wagons:
-                plan = getattr(wagon, "plan", None)
-                if plan is not None:
-                    yield from plan.items
-
-    def _plans(self):
-        """枚举车厢持有的计划，包含计划级循环接缝。"""
-        for train in self.trains:
-            for wagon in train.state.consist.wagons:
-                plan = getattr(wagon, "plan", None)
-                if plan is not None:
-                    yield plan
-
-    def _rewrite_plan_items_for_split(self, split) -> None:
-        """原子替换车厢计划中的不可变条目（P4；当前 P3a 尚无持有者）。"""
-        for train in self.trains:
-            for wagon in train.state.consist.wagons:
-                plan = getattr(wagon, "plan", None)
-                if plan is not None:
-                    plan.items[:] = [split.rewrite_plan_item(item) for item in plan.items]
-                    if plan.loop_route is not None:
-                        plan.loop_route = split.rewrite_fixed_route(plan.loop_route)
-
-    def _runtime_routes_conflict_with_signal(self, directed) -> bool:
-        """单向信号背面是否会封死某列车尚待消费的手动/计划运行路线。"""
-        edge_id, direction = directed
-        return any(
-            (edge_id, -direction) in train.state.occupancy.route
-            for train in self.trains
-        )
-
     def _split_edge_blocked_reason(self, edge_id: int) -> str | None:
-        edge = self.network.edges.get(edge_id)
-        if edge is None:
-            return "轨道不存在"
-        if edge_id in {eid for train in self.trains
-                       for eid, _direction in train.state.occupancy.occupied}:
-            return f"edge {edge_id} 正被列车车身占用"
-        if any(eid == edge_id for eid, _direction in self.signals.all_signals()):
-            return f"edge {edge_id} 已放置信号"
-        return None
+        """UI compatibility wrapper around the session-owned topology guard."""
+        return self.session.topology.split_blocked_reason(edge_id)
 
     def _can_split_edge_with_guard(self, edge_id: int, _t: float) -> bool:
         """供 Editor 在整次 BUILD 写入前调用的 P4 只读预检。"""
@@ -1805,99 +1564,17 @@ class GameLoop:
         return False
 
     def _split_edge_with_guard(self, edge_id: int, t: float) -> int | None:
-        """P4 唯一切边入口：先保护引用，成功后同步改写全部运行路径。"""
+        """Editor adapter for the session-owned topology transaction."""
         if not self._can_split_edge_with_guard(edge_id, t):
             return None
-        edge = self.network.edges[edge_id]
-
-        node_a_id, node_b_id = edge.node_a_id, edge.node_b_id
-        new_node_id = self.network.split_edge_at(edge_id, t)
-        if new_node_id is None:
-            return None
-        incident = self.network.nodes[new_node_id].incident_edge_ids
-        first_edge_id = next(
-            eid for eid in incident if self.network.edges[eid].node_a_id == node_a_id
-        )
-        second_edge_id = next(
-            eid for eid in incident if self.network.edges[eid].node_b_id == node_b_id
-        )
-        from model.topology_guard import EdgeSplit
-        split = EdgeSplit(
-            old_edge_id=edge_id,
-            t=t,
-            old_node_a_id=node_a_id,
-            old_node_b_id=node_b_id,
-            first_edge_id=first_edge_id,
-            second_edge_id=second_edge_id,
-        )
-        for train in self.trains:
-            train.state.occupancy.route = [
-                child
-                for directed in train.state.occupancy.route
-                for child in split.replace_directed(directed)
-            ]
-            if train.state.goal is not None and train.state.goal[0] == edge_id:
-                _old, old_t, direction = train.state.goal
-                train.state.goal = (
-                    (first_edge_id, old_t / t, direction)
-                    if old_t < t else
-                    (second_edge_id, (old_t - t) / (1.0 - t), direction)
-                )
-        self._rewrite_plan_items_for_split(split)
-        self.block_manager.tick_reservations(self.trains)
-        return new_node_id
+        return self.session.topology.split_edge(edge_id, t)
 
     def _rail_delete_blocked_reason(self) -> str | None:
-        """DELETE 点击轨道前的安全检查：命中对象是否被列车占用/预约。
-
-        返回拒绝原因字符串（应拒绝删除），或 None（可安全删除）。与
-        Transport Fever 2 / OpenTTD 一致：有车或有进路的区段不允许拆除。
-        被删的 edge_id 会留在列车 occupied/route 里成悬空引用，下一帧
-        dispatcher.tick（network.edges[eid]）或 kinematics 重建即崩溃
-        （2026-09 用户实测）。
-        """
-        locked = self._train_locked_edges()
-        if not locked:
-            return None
-        # editor._delete 的命中优先级是 Node > Edge，这里按同一优先级检查：
-        # 删节点走"合并两条边"（同样会移除旧 edge_id/新建边），也要拦。
-        nid = self.editor.hovered_node_id
-        if nid is not None:
-            node = self.network.nodes.get(nid)
-            if node is not None and (set(node.incident_edge_ids) & locked):
-                return f"节点 {nid} 关联的轨道正被列车占用或预约"
-            for item in self._plan_items():
-                if any(anchor.node_id == nid for anchor in item.anchors):
-                    return f"节点 {nid} 被计划锚点引用"
-                if item.fixed_route is not None and any(
-                    edge_id in node.incident_edge_ids
-                    for edge_id in item.fixed_route.used_edge_ids()
-                ):
-                    return f"节点 {nid} 关联的轨道被固定路径引用"
-            for plan in self._plans():
-                if plan.loop_route is not None and any(
-                    edge_id in node.incident_edge_ids
-                    for edge_id in plan.loop_route.used_edge_ids()
-                ):
-                    return f"节点 {nid} 关联的轨道被计划循环接缝引用"
-        eid = self.editor.hovered_edge_id
-        if eid is not None and eid in locked:
-            return f"轨道 edge {eid} 正被列车占用或预约"
-        if eid is not None:
-            if any(eid == signal_edge_id for signal_edge_id, _direction
-                   in self.signals.all_signals()):
-                return f"轨道 edge {eid} 已放置信号"
-            for item in self._plan_items():
-                if (item.goal is not None and item.goal[0] == eid) or any(
-                    anchor.exit_edge_id == eid for anchor in item.anchors
-                ) or (item.fixed_route is not None and eid in item.fixed_route.used_edge_ids()):
-                    return f"轨道 edge {eid} 被计划引用"
-            if any(
-                plan.loop_route is not None and eid in plan.loop_route.used_edge_ids()
-                for plan in self._plans()
-            ):
-                return f"轨道 edge {eid} 被计划循环接缝引用"
-        return None
+        """Pass Editor hover identity into the window-independent guard."""
+        return self.session.topology.deletion_blocked_reason(
+            node_id=self.editor.hovered_node_id,
+            edge_id=self.editor.hovered_edge_id,
+        )
 
     def _hit_test_coupler(self, _world_pos: Vec3,
                           screen_pos: tuple[int, int] | None = None) \
@@ -1972,7 +1649,7 @@ class GameLoop:
         if self.train_placement_node_id is None:
             node_id = self._snap_node_at(world_pos)
             if node_id is None:
-                print("PLAY: 左键点选节点放置新列车，右键下达寻路指令")
+                print("PLAY: 左键点选节点放置新列车，P 编辑调度计划")
                 return
             node = self.network.nodes.get(node_id)
             if not node or not node.incident_edge_ids:
@@ -2022,25 +1699,17 @@ class GameLoop:
         self.train_placement_node_id = None
         self.train_placement_consist = None
         idx = self.trains.index(new_train) + 1
-        print(f"PLAY: 列车 #{idx} 已放置，右键点击目标位置出发")
+        print(f"PLAY: 列车 #{idx} 已放置，按 P 编辑调度计划")
 
     def _begin_depot_placement(self, depot) -> None:
         """Open the minimal Depot consist builder with one control locomotive."""
         from controller.consist_builder import ConsistBuilder
-        from model.depot import depot_length
-
-        depot_edges = set(depot.member_ids)
-        for train in self.trains:
-            occupied = {edge_id for edge_id, _ in train.state.occupancy.occupied}
-            route = {edge_id for edge_id, _ in train.state.occupancy.route}
-            if depot_edges & (occupied | route):
-                self._notify(
-                    f"Depot {depot.name} is occupied; cannot create another train",
-                    FeedbackLevel.WARNING,
-                )
-                return
+        status = self.session.depot_status(depot.poi_id)
+        if not status.available:
+            self._notify(status.message, FeedbackLevel.WARNING)
+            return
         self.consist_builder = ConsistBuilder.start(
-            depot.poi_id, depot.name, depot_length(depot, self.network),
+            depot.poi_id, depot.name, status.length_m,
         )
         self._sync_consist_builder_state()
         self.active_train = None
@@ -2145,294 +1814,26 @@ class GameLoop:
         self._notify("Consist builder cancelled")
 
     def _spawn_from_selected_depot(self) -> None:
-        from model.poi import POIKind
-        from model.train_spawn import spawn_train_at_depot
-
-        depot = self.pois.get(self.train_placement_depot_id or "")
         builder = self.consist_builder
         consist = builder.consist if builder is not None else self.train_placement_consist
-        if depot is None or depot.kind != POIKind.DEPOT or consist is None:
+        depot_id = self.train_placement_depot_id
+        if depot_id is None or consist is None:
             self._notify("生成失败：Depot 或编组已不存在", FeedbackLevel.WARNING)
             return
-        depot_edges = set(depot.member_ids)
-        for train in self.trains:
-            occupied = {edge_id for edge_id, _ in train.state.occupancy.occupied}
-            route = {edge_id for edge_id, _ in train.state.occupancy.route}
-            if depot_edges & (occupied | route):
-                self._notify(
-                    f"生成失败：Depot {depot.name} 已有列车占用",
-                    FeedbackLevel.WARNING,
-                )
-                return
-        try:
-            new_train = spawn_train_at_depot(
-                self.network, depot, consist,
-                direction=self.train_placement_direction,
-            )
-        except ValueError as exc:
-            self._notify(f"生成失败：{exc}", FeedbackLevel.WARNING)
+        result = self.session.dispatch(SpawnTrainAtDepot(
+            depot_id, consist, direction=self.train_placement_direction,
+        ))
+        if not result.ok or result.train is None:
+            self._notify(result.message, FeedbackLevel.WARNING)
             return
-        self.trains.append(new_train)
-        self.active_train = new_train
+        self.active_train = result.train
         self.train_v_target = 0.0
         self.camera.follow_enabled = True
         self.train_placement_depot_id = None
         self.train_placement_consist = None
         self.consist_builder = None
         self.gui.hide_consist_builder()
-        idx = self.trains.index(new_train) + 1
-        self._notify(f"列车 #{idx} 已从 Depot {depot.name} 生成，可按 P 添加计划")
-
-    def _play_right_click(self, world_pos: Vec3) -> None:
-        """右键：对焦点列车下达寻路指令。"""
-        if self.active_train is None:
-            print("PLAY: 未选中列车，左键先选中或放置")
-            return
-        self._issue_path_order(world_pos)
-
-    def _find_path_any_goal_direction(
-        self, start_edge_id, start_t, start_direction, goal_edge_id, goal_t,
-        *, allow_reversal, debug, consist_length,
-        fixed_goal_direction: int | None = None,
-        ignore_signals: bool = False,
-    ):
-        """玩家点击目标点时不指定到达方向，分别尝试 +1/-1，取代价更低者。
-
-        Step 2：find_path_from_point 现在要求显式 goal_direction（消除到达
-        方向歧义），但 PLAY 模式下玩家右键点选轨道并不表达"以哪个方向进站"
-        的意图，所以在这一层统一枚举两个方向。
-
-        fixed_goal_direction: 连挂驶向用：到达方向固定为本车当前逻辑前进方向，
-        防止寻路为了更短路径擅自选择相反到达方向。目标列车可同向或反向，端头
-        配对由停车后的四端组合归一化处理。其余
-        场景（右键普通寻路）不传，保持枚举。
-
-        ignore_signals: 连挂驶向用（2026-09 bug2 现场，用户裁决"调车忽略
-        一切限制、只看轨道拓扑"）：连挂驶向要把车开到对方占用的受保护区间
-        甚至逆单向信号（相对信号把区间禁成单行时，正向追尾会因 One-Way
-        被判不可达/被迫绕行）。此时寻路过滤用 None（纯拓扑 + turn_allowed，
-        不看 One-Way 背面禁行）——调车引导语义，普通寻路不受影响。
-
-        consist_length 必须传真实列车长度（Step 3 阶段 B）：决定折返在
-        哪些 endpoint 可行——simple_segment 长度不足的死端会被寻路层直接
-        排除，避免"折返后车尾越过 turnout"或"死端间无限振荡"的问题。
-
-        find_path_from_point 不再修改网络（起点/终点都不分割），两次调用
-        可以直接复用其中一次的结果，不需要"先探路再提交"的两阶段流程。
-
-        Step 5（远场/近场拆分，2026-09）：这是**唯一跑 Dijkstra 的地方**
-        （远场寻路），默认只用 `SignalTable.passable_topology_only` 过滤——
-        只看拓扑级的单向硬性限制（One-Way PBS 背面永久禁止），不看闭塞
-        占用/预约状态。判定可达性、算出的是"理论上能不能走到"和"完整
-        预期路径"，不该因为"眼前有别的车"就判不可达（红灯不代表这里
-        真的走不了，只代表暂时被占用）。近场调度（预约 + 授权 + 信号前
-        停车等待）现在完全由 `model/dispatch.py::TrainDispatcher` 每帧处理
-        （Step 6），不重新跑 Dijkstra、也不在这里处理。因此这里不再需要
-        `requesting_train` 参数。
-
-        返回 (path, start_offset, end_offset, goal_direction) 或 None
-        （枚举方向都不可达）。
-        """
-        from model.pathfinding import find_path_from_point
-        passable_fn = (None if ignore_signals
-                       else self.signals.passable_topology_only)
-        best = None
-        best_gd = None
-        for gd in (fixed_goal_direction,) if fixed_goal_direction is not None \
-                else (1, -1):
-            result = find_path_from_point(
-                self.network, start_edge_id, start_t, start_direction,
-                goal_edge_id, goal_t, gd,
-                passable_fn=passable_fn,
-                allow_reversal=allow_reversal, consist_length=consist_length, debug=debug,
-            )
-            if result is not None and (best is None or result[0].total_cost < best[0].total_cost):
-                best = result
-                best_gd = gd
-        if best is None:
-            return None
-        return (*best, best_gd)
-
-    def _apply_route_result(
-        self, train, path, start_offset: float, end_offset: float,
-        goal_edge_id: int, goal_t: float, goal_direction: int,
-        stop_before_m: float = 0.0,
-    ) -> None:
-        """将 find_path_from_point 的结果转换为 route + remaining_to_goal，下达给 train。
-
-        保留车身位置和车头后方历史；assign_route 清除窗口中车头前方的
-        整边余量，再接入待走 route。goal 三元组用于中途折返后的距离记账。
-
-        stop_before_m: 车头转向架在到达几何目标点前提前停车的距离（米）。连挂
-        驶向用——停车点是"车头转向架"，但连挂要求**车钩**贴住对方尾钩；车钩在
-        转向架前方 head_offset（20m 车 ≈2.5m），所以驶向连挂目标须提前
-        head_offset 停车（docs/consist_ui.md §5.2，2026-09 修正：旧实现把转向架
-        开到目标点，车钩越过 2.5m 永远够不上 <1m 判定）。
-        """
-        head_directed = train.head_directed_edge()
-        if path.edges and path.edges[0] == head_directed:
-            route = path.edges[1:]
-        else:
-            # 首边不匹配代表当前就需要原地折返才能出发；直接走通用的
-            # 折返重寻路路径：先清空 route 触发不了 needs_reversal（那是
-            # advance_occupied_path 的中途检测），这里改为显式调用
-            # reverse_in_place 后再走一次 assign_route。
-            if train.is_parked():
-                if not train.reverse_in_place():
-                    print("PLAY: 无法起步行车方向（原地折返被拒，见上方原因）")
-                    return
-                head_directed = train.head_directed_edge()
-                route = path.edges[1:] if (path.edges and path.edges[0] == head_directed) else path.edges
-            else:
-                print("PLAY: 需要折返才能出发，请先停车")
-                return
-        remaining_to_goal = (path.total_cost - start_offset - end_offset
-                             - stop_before_m)
-        # 记录本次指令的停车提前量（连挂驶向用）；折返（_do_auto_reversal）
-        # 后按几何重算 remaining 时要减去同一个提前量（2026-09 bug2 修复）。
-        train._stop_before_m = stop_before_m
-        train.assign_route(route, max(0.0, remaining_to_goal),
-                           (goal_edge_id, goal_t, goal_direction))
-
-    def _issue_goal_order(
-        self, train, goal_edge_id: int, goal_t: float, label: str,
-        stop_before_m: float = 0.0,
-        goal_direction: int | None = None,
-        ignore_signals: bool = False,
-    ) -> None:
-        """对指定列车下达"驶向 (goal_edge_id, goal_t)"的远场寻路指令。
-
-        由 _issue_path_order（右键）与 _couple_to_hovered（K 键连挂驶向）共用。
-        远场寻路（Dijkstra，默认只看拓扑 + One-Way PBS 反方向硬性禁止）选方向
-        -> 下达完整远场 route。
-
-        goal_direction: 连挂驶向用——固定为本车当前逻辑前进方向，避免寻路擅自
-        改变接近方向；目标端自身朝向不作为拒绝条件。普通右键寻路不传。
-
-        ignore_signals: 连挂驶向用（2026-09 用户裁决"调车忽略一切限制"）——
-        寻路过滤用纯拓扑（忽略 One-Way 背面禁行），配合 dispatch 的调车全放行
-        分支，让驶向连挂能开进对方占用的受保护区间甚至逆单向。普通寻路不传。
-
-        find_path_from_point 不再修改网络（起点/终点都不分割），一次调用即可
-        拿到可下达的干净路径，不再需要"探路+提交"两阶段流程。
-
-        Step 6（信号接入运动控制，2026-09）：这里不再做任何预约/拒绝——远场
-        寻路只回答"理论上可达吗"，判定可达性靠 `passable_topology_only`（拓扑
-        单向限制），与闭塞占用/预约无关（红灯不代表不可达，只代表暂时被占）。
-        列车拿到完整远场 route 后，由 `TrainDispatcher` 每帧推进预约：前方红灯
-        时开到信号前停车等待、绿灯时自动续约恢复，对应 OpenTTD"接受指令、信号
-        前等待"的语义。这里只负责可达性判定 + 下达 route。
-        """
-        def _edge_pos(edge, t):
-            na = self.network.nodes[edge.node_a_id].position
-            nb = self.network.nodes[edge.node_b_id].position
-            if not edge.is_arc:
-                return na + (nb - na) * t
-            from model.geom_utils import rotate_around_axis
-            return edge.arc_center + rotate_around_axis(
-                edge.arc_start_dir, edge.arc_normal, edge.arc_angle_rad * t
-            ) * edge.arc_radius
-
-        start_edge_id, start_t = train.current_edge_and_t()
-        start_direction = train.current_direction()
-        consist_length = train.state.consist.total_length
-        result = self._find_path_any_goal_direction(
-            start_edge_id, start_t, start_direction, goal_edge_id, goal_t,
-            allow_reversal=True, debug=False, consist_length=consist_length,
-            fixed_goal_direction=goal_direction,
-            ignore_signals=ignore_signals,
-        )
-        if result is None:
-            print(f"PLAY: 不可达 ({label})")
-            return
-        path, start_offset, end_offset, goal_direction = result
-
-        # Right-click and manual K coupling are deliberately retained as an
-        # explicitly named, temporary takeover. The next PlanDispatcher tick
-        # observes the changed goal and drops the old plan execution lease.
-        train.control_authority = TrainControlAuthority.MANUAL_TAKEOVER
-
-        se = self.network.edges[start_edge_id]
-        ge = self.network.edges[goal_edge_id]
-        self.train_path_virtual_points = [_edge_pos(se, start_t), _edge_pos(ge, goal_t)]
-        self._apply_route_result(train, path, start_offset, end_offset,
-                                 goal_edge_id, goal_t, goal_direction,
-                                 stop_before_m=stop_before_m)
-        self.train_path = None  # 可视化路径按需从 occupancy+route 重建，不再缓存
-        # 不下达后清零巡航：真实 GUI 每帧把 self.train_v_target 写回
-        # active_train.v_target（run()），旧代码在这里清零会把玩家已用 ↑
-        # 建立的巡航抹掉——"停车 ↑ 设速→右键设目的地"或"行驶中右键改向"
-        # 后列车刹停不动（2026-09 bug2，橙色路径可见但车不走）。手动驾驶
-        # 语义不变：停放车巡航=0 下达后仍需按 ↑ 起步；急停（空格）才清零。
-        idx = self.trains.index(train) + 1
-        cruise = train.v_target
-        cruise_hint = (f"，按 ↑ 起步" if cruise <= 0.0
-                       else f"，保持 {cruise:.1f} m/s 巡航")
-        print(f"PLAY: 列车 #{idx} → {label}，剩余 {train.state.remaining_to_goal:.0f} m"
-              f"{cruise_hint}")
-
-    def _issue_path_order(self, world_pos: Vec3) -> None:
-        """对 active_train 下达寻路指令（Edge 途中或 Node）。
-
-        右键目标会先检查是否吸附到其他列车的端头车钩（5m 范围内）——
-        吸附命中即下达驶向该车钩的指令，到位后由 _auto_couple_on_stop
-        （停车事件自动连挂，docs/consist_ui.md §5.2/§9-4）自动连挂。
-        """
-
-        # Couple-2：检查是否吸附到其他列车端头车钩（5m 范围内）。
-        # 与 K 键语义等价（2026-09 定稿）：吸附命中后走 drive_couple_goal 宽松栅栏
-        # 判定（前方 + 护栏距离），可达性交给寻路，不再是"无条件把车头开到
-        # 任意端头坐标"（那会在目标在身后时绕大圈/折返边，见 docs/consist_ui.md §5.2）。
-        COUPLE_SNAP = 5.0
-        snapped_target = None  # 被吸附端头车钩所属的列车（连挂豁免用，§5.5）
-        for other in self.trains:
-            if other is self.active_train:
-                continue
-            head_data, tail_data = other.kinematics.get_end_coupler_data(other.state.s)
-            for cp_pos, _cp_edge_id, _cp_t in (head_data, tail_data):
-                if (cp_pos - world_pos).length() < COUPLE_SNAP:
-                    snapped_target = other
-                    break
-            if snapped_target:
-                break
-
-        train = self.active_train
-        if snapped_target is not None:
-            # 驶向连挂判定（与 K 键一致）
-            from controller.coupling import drive_couple_goal, head_hook_offset
-            goal = drive_couple_goal(train, snapped_target)
-            if goal is None:
-                print("PLAY: 无法连挂——前进方向内没有可用端头（不支持倒车连挂）")
-                return
-            goal_edge_id, goal_t = goal
-            self._issue_goal_order(train, goal_edge_id, goal_t,
-                                   f"连挂 #{self.trains.index(snapped_target)+1} 端头",
-                                   stop_before_m=head_hook_offset(train),
-                                   goal_direction=train.current_direction(),
-                                   ignore_signals=True)
-            train.couple_approach_partner = snapped_target
-            print(f"PLAY: 吸附到列车 #{self.trains.index(snapped_target)+1} 车钩，"
-                  f"到位后自动连挂")
-            return
-
-        goal = self._snap_edge_at(world_pos)
-        if goal is not None:
-            goal_edge_id, goal_t = goal
-            self._issue_goal_order(train, goal_edge_id, goal_t,
-                                   f"edge {goal_edge_id} t={goal_t:.2f}")
-            return
-
-        node_id = self._snap_node_at(world_pos)
-        if node_id is None:
-            print("PLAY: 右键请靠近节点或轨道")
-            return
-        goal_node = self.network.nodes.get(node_id)
-        if goal_node is None:
-            return
-        goal_edge_id = next(iter(goal_node.incident_edge_ids))
-        goal_edge = self.network.edges[goal_edge_id]
-        goal_t = 0.0 if goal_edge.node_a_id == node_id else 1.0
-        self._issue_goal_order(train, goal_edge_id, goal_t, f"节点 {node_id}")
+        self._notify(result.message)
 
     def _signal_left_click(self, world_pos: Vec3) -> None:
         """SIGNAL 模式左键：在最近节点上放置一个方向的信号。
@@ -2446,12 +1847,9 @@ class GameLoop:
         Step 3：颜色改为由闭塞占用自动推导（BlockManager），玩家不再
         能手动切换红绿——点击已存在的信号槛位只打印提示，不做任何
         状态改动（Step 2 的 toggle 交互已废弃，见 model/signal.py 顶部
-        说明）。放置/移除信号会改变闭塞划分，需要 BlockManager 重算，
-        当前实现是每帧无条件 rebuild（见 model/block.py），这里不用
-        手动触发。
+        说明）。放置信号会改变闭塞划分；TopologyService 在提交后立即重建
+        保护包络，Session tick 仍会按帧重算。
         """
-        from model.topology_guard import plans_conflict_with_signal
-
         node_id = self._snap_node_at(world_pos)
         if node_id is None:
             edge_hit = self._snap_edge_at(world_pos)
@@ -2463,9 +1861,11 @@ class GameLoop:
             # resolve_directed_edge_by_click）。旧边反向固定路线会被该信号从背面
             # 永久封死，必须在切边前整次拒绝，不能留下"轨道已切、信号未放"。
             prospective_signal = (edge_id, 1)
-            if (plans_conflict_with_signal(self._plans(), prospective_signal)
-                    or self._runtime_routes_conflict_with_signal(prospective_signal)):
-                print("SIGNAL 拒绝：该单向方向会封死已有固定或运行路径")
+            reason = self.session.topology.signal_route_blocked_reason(
+                prospective_signal,
+            )
+            if reason is not None:
+                print(f"SIGNAL 拒绝：{reason}")
                 return
             node_id = self._split_edge_with_guard(edge_id, t)
             if node_id is None:
@@ -2479,18 +1879,8 @@ class GameLoop:
 
         from model.pathfinding import _directed_from
         directed = _directed_from(self.network, best_edge_id, node_id)
-        if self.signals.has_signal(directed):
-            print(f"SIGNAL: 节点 {node_id} 方向 edge {best_edge_id} 已有信号"
-                  f"（颜色由占用状态自动决定，不支持手动切换）")
-        elif self.signals.is_blocked_backside(directed):
-            print(f"SIGNAL: 节点 {node_id} 方向 edge {best_edge_id} 是反向信号的背面，"
-                f"不能在此放置（One-Way PBS，先点另一侧删除或换方向）")
-        elif (plans_conflict_with_signal(self._plans(), directed)
-              or self._runtime_routes_conflict_with_signal(directed)):
-            print("SIGNAL 拒绝：该单向方向会封死已有固定或运行路径")
-        else:
-            self.signals.place(directed)
-            print(f"SIGNAL: 节点 {node_id} 方向 edge {best_edge_id} 新建信号")
+        result = self.session.topology.place_signal(directed)
+        print(result.message)
 
     def _snap_node_at(self, world_pos: Vec3) -> int | None:
         """返回点击命中的节点 ID，未命中返回 None。"""
@@ -2505,7 +1895,7 @@ class GameLoop:
         return None
 
     def _train_mode_click(self, world_pos: Vec3) -> None:
-        pass  # ponytail: 旧入口，已由 _play_left_click/_play_right_click 替代，保留避免引用断裂
+        pass  # Legacy compatibility hook; PLAY selection is handled by _play_left_click.
 
 
 

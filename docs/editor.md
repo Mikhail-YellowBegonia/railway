@@ -751,9 +751,9 @@ class PreviewGeometry:
   0.002 ms/次，满足 60fps 要求
 - I 键可视化：瓦片边界 + 查询邻域高亮（debug 用）
 
-**当前状态**：编辑器基础能力已完成并服务于 P9 demo 收口。本文件后续内容主要保留
-历史设计与实现依据；新的开发顺序以 `docs/roadmap.md` 和
-`docs/progress_snapshot.md` 为准，不再把进阶平行吸附列为当前近期重点。
+**当前状态**：编辑器基础能力已完成并服务于冻结的 Demo。本文件后续内容主要保留
+历史设计与实现依据；新的维护顺序以 `docs/maintenance_plan.md` 和
+`docs/architecture/current.md` 为准，不再把进阶平行吸附列为当前近期重点。
 
 **近期开发重点仍是编辑器**：车辆、地形、经济等其它模块暂不启动。
 

@@ -6,6 +6,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from controller.plan_editor import PlanEditor
+from application.game_session import GameSession
+from application.commands import MovePlanItem, TogglePlanRepeat
+from model.block import BlockManager
+from model.dispatch import TrainDispatcher
 from model.occupancy import OccupancyState
 from model.rail_network import RailNetwork
 from model.train_entity import TrainEntity, TrainState
@@ -13,6 +17,9 @@ from model.train_physics import SimplePhysics
 from model.vec3 import Vec3
 from model.wagon import Consist, create_simple_car
 from model.plan import Plan, PlanCommand, PlanItem
+from model.plan_dispatch import PlanDispatcher
+from model.poi import POIKind, POIMemberKind, POITable, StationTable
+from model.signal import SignalTable
 
 
 network = RailNetwork()
@@ -30,7 +37,30 @@ train = TrainEntity(
     network,
     SimplePhysics(),
 )
-editor = PlanEditor(network)
+pois = POITable()
+pois.create(
+    POIMemberKind.EDGE, [e1], kind=POIKind.PLATFORM,
+    name="Platform 1", poi_id="platform-1", network=network,
+)
+stations = StationTable()
+
+
+def make_session(trains, *, passable_fn=None):
+    signals = SignalTable()
+    blocks = BlockManager()
+    plans = PlanDispatcher(
+        network, pois=pois, stations=stations, passable_fn=passable_fn,
+    )
+    return GameSession(
+        network=network, signals=signals, pois=pois, stations=stations,
+        trains=trains, block_manager=blocks,
+        dispatcher=TrainDispatcher(network, signals, blocks),
+        plan_dispatcher=plans,
+    )
+
+
+session = make_session([train])
+editor = PlanEditor(network, command_dispatch=session.dispatch)
 
 # ① 只有停放且有控制车的列车能进入。
 train.assign_route([(e1, 1)], 20.0, (e1, 1.0, 1))
@@ -87,7 +117,12 @@ one_way_train = TrainEntity(
     network,
     SimplePhysics(),
 )
-one_way_editor = PlanEditor(network, passable_fn=lambda _edge, direction: direction > 0)
+one_way_passable = lambda _edge, direction: direction > 0
+one_way_session = make_session([one_way_train], passable_fn=one_way_passable)
+one_way_editor = PlanEditor(
+    network, passable_fn=one_way_passable,
+    command_dispatch=one_way_session.dispatch,
+)
 assert one_way_editor.enter(one_way_train)[0]
 assert "计划终点" in one_way_editor.click_edge(e0, 0.5)
 assert one_way_editor.confirm()[0]
@@ -163,6 +198,12 @@ assert poi_item.couple_selector.poi_id == "platform-1"
 assert poi_item.fixed_route is None
 print("✅ ⑥d POI 连挂 selector 保存声明式意图，不冻结唯一路径")
 
+before_count = len(wagon.plan)
+ok, message = editor.append_goto_couple_poi("missing-poi")
+assert not ok and "不存在" in message
+assert len(wagon.plan) == before_count
+print("✅ ⑥e 失效 POI selector 在应用边界拒绝，不污染正式计划")
+
 # ⑦ 最小管理能力：编辑态可删除当前条目或清空计划；不在数据层隐式重算路线。
 wagon.plan = Plan([PlanItem.wait_couple(), PlanItem.wait_couple()], repeat=False)
 ok, message = editor.remove_current()
@@ -170,5 +211,28 @@ assert ok and "已删除第 1 条" in message and len(wagon.plan) == 1
 ok, message = editor.clear_plan()
 assert ok and wagon.plan is None
 print("✅ ⑦ 编辑态 Delete / Ctrl+Delete 所需的删除当前条目和清空计划能力")
+
+# ⑧ 调度面板与编辑器共用同一命令边界：修改活动租约前先暂停，重排时保持当前条目。
+first_wait = PlanItem.wait_couple()
+second_reverse = PlanItem.reverse()
+wagon.plan = Plan([first_wait, second_reverse])
+wagon.plan.pointer = 0
+train.plan_execution = object()
+move_result = session.dispatch(MovePlanItem(train, wagon, 0, 1))
+assert move_result.ok and move_result.paused and move_result.item_index == 1
+assert train.plan_paused and train.plan_execution is None
+assert wagon.plan.items == [second_reverse, first_wait]
+assert wagon.plan.pointer == 1 and wagon.plan.current() is first_wait
+repeat_result = session.dispatch(TogglePlanRepeat(train, wagon))
+assert repeat_result.ok and not wagon.plan.repeat
+print("✅ ⑧ 应用命令统一计划重排/循环切换，并在活动租约修改前安全暂停")
+
+stale_owner = create_simple_car(
+    length=5.0, mass=30.0, P_rated=1000.0, have_control=True,
+)
+rejected = session.dispatch(TogglePlanRepeat(train, stale_owner))
+assert not rejected.ok and "不属于当前编组" in rejected.message
+assert not wagon.plan.repeat
+print("✅ ⑨ 过期控制车引用被应用边界拒绝")
 
 print("\n全部通过")

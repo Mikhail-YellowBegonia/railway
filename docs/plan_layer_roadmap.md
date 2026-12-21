@@ -4,7 +4,8 @@
 > **Q22 五问** 拍板、细节由 **Q23 九问**封口（**已全部答复**，见 §1）。
 > **✅ 规划阶段已封口：§3 阶段表"被谁卡住"一列已清空，从 P0 开始实现。**
 > **历史上级索引**：已归档的 `docs/archive/roadmap-prototype-to-demo.md` #7
->（最大 demo 缺口）→ 本稿。当前 post-demo 工作见 `docs/roadmap_next.md`。
+>（最大 Demo 缺口）→ 本稿。本稿是已完成的历史实施记录；当前维护工作见
+> [`docs/maintenance_plan.md`](maintenance_plan.md)。
 > **配套**：`docs/wagon_centric_data.md`（计划层机制 Q13~Q17）、`docs/poi.md`（POI 基础层与消费边界）。
 
 ---

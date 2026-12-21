@@ -1,18 +1,4 @@
-"""PLAY 模式寻路指令回归：巡航速度（v_target）在"下达寻路指令"后应保留。
-
-2026-09 bug2（用户报告：橙色路径可见但设了 v_target 列车不动）：
-真实 GUI 主循环 run() 每帧执行 `active_train.v_target = train_v_target`
-（写回巡航），而 `_issue_goal_order` 旧实现下达指令后把 `train_v_target`
-清零 → 玩家"停车按 ↑ 设巡航 → 右键设目的地"或"行驶中右键改向"后巡航被
-抹掉，列车刹停——表现为有路径（route 已下达、渲染成橙色）却不动。
-
-修复：下达寻路指令**不清零巡航**（急停/空格仍清零，见 game_loop.py 空格
-分支）；停放车巡航=0 时下达后打印"按 ↑ 起步"，手动驾驶语义不变。
-
-回归场景：
-A) 先设巡航 8 m/s → 下达寻路指令 → 巡航保留、列车按巡航前进（bug2 主场景）；
-B) 停放巡航 0 → 下达指令 → 巡航仍 0（手动驾驶，需玩家 ↑ 起步）。
-"""
+"""PLAY 控制边界：计划编辑是列车运行指令的唯一入口。"""
 import os
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -95,63 +81,42 @@ try:
         t.kinematics = t._build_kinematics()
         return t
 
-    def sim(t, seconds):
-        """复刻 run() 每帧巡航写回 + dispatcher.tick 推进，跑满或到站。"""
-        for _ in range(int(seconds / DT)):
-            if t.is_parked():
-                break
-            gl.active_train.v_target = gl.train_v_target  # == run() 巡航写回
-            gl.dispatcher.tick(t, DT, t.v_target, gl.trains)
-            gl.block_manager.rebuild(gl.network, gl.signals)
-            gl.block_manager.tick_reservations(gl.trains)
+    # PLAY 右键是空操作，不得改变 route、goal 或速度。
+    t_boundary = place(e0.edge_id, head_s=20.0)
+    gl.replace_trains([t_boundary])
+    gl.active_train = t_boundary
+    gl.editor.set_mode(gl_module.EditMode.PLAY)
+    before_state = (
+        list(t_boundary.state.occupancy.route), t_boundary.state.goal,
+        t_boundary.state.remaining_to_goal, t_boundary.v_target,
+    )
+    before_consist = t_boundary.state.consist
+    before_wagons = tuple(before_consist.wagons)
+    before_partner = t_boundary.couple_approach_partner
+    before_train_count = len(gl.trains)
+    gl._handle_mouse_down(pygame.event.Event(
+        pygame.MOUSEBUTTONDOWN, button=3, pos=(512, 384),
+    ))
+    after_state = (
+        list(t_boundary.state.occupancy.route), t_boundary.state.goal,
+        t_boundary.state.remaining_to_goal, t_boundary.v_target,
+    )
+    assert after_state == before_state
+    print("✅ PLAY 右键不改变列车运行状态")
 
-    # ---- 场景 A（bug2 主场景）：先设巡航 8 → 下达寻路指令 → 巡航保留并前进
-    tA = place(e0.edge_id, head_s=36.0)      # 车头在 e0 中部朝 +1（x=36）
-    gl.trains = [tA]
-    gl.active_train = tA
-    gl.train_v_target = 8.0                  # 玩家按住 ↑ 建立的巡航
-    tA.v_target = 8.0
-    gl._issue_goal_order(tA, e2.edge_id, 0.5, "bug2 场景 A")
-    assert gl.train_v_target == 8.0, \
-        f"下达寻路指令后巡航应保留（bug2 回归），实际 {gl.train_v_target}"
-    assert tA.state.occupancy.route, "指令应已下达（route 非空）"
-    start_abs = tA.state.abs_s
-    sim(tA, 12.0)
-    assert tA.state.abs_s > start_abs + 5.0, \
-        f"设巡航后下达指令列车应前进（bug2 回归），位移={tA.state.abs_s - start_abs:.1f}m"
-    print(f"✅ bug2 回归 A：下达指令后巡航保留，列车前进 "
-          f"{tA.state.abs_s - start_abs:.1f} m")
-
-    # ---- 场景 B：停放巡航 0 → 下达 → 巡航仍 0（手动驾驶语义不变）
-    tB = place(e0.edge_id, head_s=20.0)
-    gl.trains = [tB]
-    gl.active_train = tB
-    gl.train_v_target = 0.0
-    tB.v_target = 0.0
-    gl._issue_goal_order(tB, e2.edge_id, 0.5, "bug2 场景 B")
-    assert gl.train_v_target == 0.0, "停放巡航 0 下达后应仍为 0（需玩家 ↑ 起步）"
-    print("✅ 手动驾驶语义：巡航 0 下达后不自动起步（打印按 ↑ 提示）")
-
-    # ---- 场景 C：死端折返后精确到 goal（bug2 现场：折返绕行 remaining 虚高）
-    # 直线 0..240（e0..e3），A 头 x=145 朝 +x（前方死端 240）；goal x=84 在
-    # A 身后（e1 t=0.4）→ 唯一路径 = 开到 240 死端原地折返再回来。旧代码
-    # _do_auto_reversal 折返后 remaining 仍按"正向继续"计、虚高一条往返段，
-    # 列车越过 goal 冲到 0 端授权边界才停（表现为"驶向目标却停到下一个
-    # node"）。修复后折返按几何重算 remaining → 精确停在 x≈84。
-    tC = place(e2.edge_id, head_s=25.0)   # 头在 e2(120..180) 内 x=145，朝 +x
-    gl.trains = [tC]
-    gl.active_train = tC
-    gl.train_v_target = 8.0
-    tC.v_target = 8.0
-    gl._issue_goal_order(tC, net.edges[1].edge_id, 0.4, "bug2 场景 C（死端折返）")
-    assert (tC.state.occupancy.route or tC.state.remaining_to_goal > 0.5), \
-        "折返路径应已下达"
-    sim(tC, 120.0)
-    assert tC.is_parked(), f"折返后应到站 park，实际 not parked"
-    cx = tC.kinematics._path_kin.pose_at(tC.state.abs_s).position.x
-    assert abs(cx - 84.0) < 2.0, \
-        f"死端折返后应精确停在 goal x≈84，实际 head_x={cx:.1f}（修复前会冲过到 x≈0）"
-    print(f"✅ bug2 场景 C：死端折返后精确到 goal（head_x={cx:.1f}，不再冲过）")
+    # 旧手动驾驶/连挂/折返键在普通 PLAY 中不再控制列车；计划编辑器内的
+    # K/Enter/R 语义由 plan_editor.active 单独持有。
+    for key in (pygame.K_k, pygame.K_RETURN, pygame.K_r):
+        gl._handle_keydown(pygame.event.Event(pygame.KEYDOWN, key=key))
+        assert (
+            list(t_boundary.state.occupancy.route), t_boundary.state.goal,
+            t_boundary.state.remaining_to_goal, t_boundary.v_target,
+        ) == before_state
+        assert t_boundary.state.consist is before_consist
+        assert tuple(t_boundary.state.consist.wagons) == before_wagons
+        assert t_boundary.couple_approach_partner is before_partner
+        assert len(gl.trains) == before_train_count
+    print("✅ PLAY 的 K/Enter/R 不改变运行状态或编组")
 
     # ---- 场景 D：空格显式暂停计划自动驾驶；调度器不得下一帧重新抢回控制。
     tD = place(e0.edge_id, head_s=20.0)
@@ -164,7 +129,7 @@ try:
             20.0, 30.0,
         ),
     )])
-    gl.trains = [tD]
+    gl.replace_trains([tD])
     gl.active_train = tD
     gl.train_v_target = 12.0
     gl.plan_dispatcher.tick(tD, gl.trains)
@@ -196,4 +161,4 @@ finally:
         os.remove(_tmp)
     pygame.quit()
 
-print("\n✅ 全部 PLAY 寻路指令（巡航保留）回归通过")
+print("\n✅ PLAY 计划控制边界回归通过")

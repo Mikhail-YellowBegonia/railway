@@ -17,8 +17,9 @@ from model.train_entity import TrainEntity, TrainState
 from model.train_physics import SimplePhysics
 from model.vec3 import Vec3
 from model.wagon import Consist, create_simple_car
-from controller.coupling import end_coupler_pos, head_hook_offset
-from controller.coupling import find_couple_pair
+from model.coupling import end_coupler_pos, head_hook_offset
+from model.coupling import find_couple_pair
+from application.game_session import GameSession
 
 
 def make_line():
@@ -62,14 +63,14 @@ movement = TrainDispatcher(network, signals, blocks)
 plans.tick(train)
 assert train.state.occupancy.route == [(e1, 1)]
 assert train.state.goal == (e1, 1.0, 1)
-# 临时手动指令覆盖时，计划令牌须失效，不能在行驶中抢回既有 route。
+# 外部运行状态变化时，计划令牌须失效，不能在行驶中抢回既有 route。
 train.assign_route([], 5.0, (e0, 0.5, 1))
 plans.tick(train)
 assert train.plan_execution is None and train.state.goal == (e0, 0.5, 1)
 train.emergency_stop()
 plans.tick(train)
 assert train.plan_execution is not None and train.state.goal == (e1, 1.0, 1)
-print("✅ ① 临时行车覆盖会解除计划令牌，停放后才可重新激活")
+print("✅ ① 外部运行状态变化会解除计划令牌，停放后才可重新激活")
 for _ in range(60 * 30):
     movement.tick(train, 1.0 / 60.0, train.v_target, [train])
     if train.is_parked():
@@ -300,23 +301,29 @@ physical_blocks = BlockManager()
 physical_signals = SignalTable()
 physical_blocks.rebuild(network3, physical_signals)
 physical_dispatch = TrainDispatcher(network3, physical_signals, physical_blocks)
-physical_plans.tick(driving, [driving, waiting])
-for _ in range(60 * 30):
-    physical_dispatch.tick(driving, 1.0 / 60.0, driving.v_target, [driving, waiting])
-    if driving.is_parked():
-        break
-assert driving.is_parked()
-match = find_couple_pair(driving, [driving, waiting])
-assert match is not None and match.merged_head is waiting and match.merged_rear is driving
-groups = (
-    {wagon.wagon_id for wagon in match.merged_head.state.consist.wagons},
-    {wagon.wagon_id for wagon in match.merged_rear.state.consist.wagons},
+physical_session = GameSession(
+    network=network3, signals=physical_signals,
+    pois=physical_plans.pois, stations=physical_plans.stations,
+    trains=[driving, waiting], block_manager=physical_blocks,
+    dispatcher=physical_dispatch, plan_dispatcher=physical_plans,
 )
-physical_merged = match.merged_head.couple_with(match.merged_rear)
-physical_plans.on_coupled(physical_merged, groups)
+couple_events = []
+for _ in range(60 * 30):
+    frame = physical_session.tick(1.0 / 60.0)
+    couple_events.extend(frame.coupled)
+    if couple_events:
+        break
+assert len(couple_events) == 1
+assert frame.just_stopped == (driving,)
+assert couple_events[0].merged_head is waiting
+assert couple_events[0].merged_rear is driving
+physical_merged = couple_events[0].new_train
+assert physical_session.trains == [physical_merged]
 assert driver.plan.pointer == 1
 assert len(physical_merged.state.consist.wagons) == 2
-print("✅ ⑪ 冻结计划完成真实驶近、车钩对位、合并与事件推进")
+assert physical_session.tick(1.0 / 60.0).coupled == (), "合并后不得重复推进连挂计划"
+assert driver.plan.pointer == 1
+print("✅ ⑪ 无窗口 Session tick 完成真实驶近、停车事件、合并与单次计划推进")
 
 # ⑫ 节点边界有两种等价表示：入边末端与出边起点。制动停在节点前几厘米时，
 # 下一条固定路径可从合法出边继续；不切边、不改位置、不重新寻路。
@@ -801,19 +808,28 @@ action_train = TrainEntity(
 )
 edge_plans.tick(action_train, [action_train])
 assert action_wagons[0].plan.pointer == 1 and action_train.current_direction() == -1
-edge_plans.tick(action_train, [action_train])
-actions = edge_plans.take_decouple_actions()
-assert len(actions) == 1 and actions[0].after == 1
-edge_plans._decouple_actions = actions
-from controller.game_loop import GameLoop
-loop = GameLoop.__new__(GameLoop)
-loop.plan_dispatcher = edge_plans
-loop.trains = [action_train]
-loop.active_train = action_train
-loop._execute_plan_decouples()
-assert actions[0].plan.pointer == 0
-assert len(loop.trains) == 2
-assert action_wagons[0] in loop.active_train.state.consist.wagons
-print("✅ ㉑ 计划折返与‘车头后第 n 位解挂’由 GameLoop 原子执行并循环步进")
+action_signals = SignalTable()
+action_blocks = BlockManager()
+action_session = GameSession(
+    network=edge_net, signals=action_signals,
+    pois=edge_plans.pois, stations=edge_plans.stations,
+    trains=[action_train], block_manager=action_blocks,
+    dispatcher=TrainDispatcher(edge_net, action_signals, action_blocks),
+    plan_dispatcher=edge_plans,
+)
+split_frame = action_session.tick(1.0 / 60.0)
+split_events = split_frame.decoupled
+assert action_wagons[0].plan.pointer == 0
+assert len(action_session.trains) == 2 and action_train not in action_session.trains
+assert len(split_events) == 1
+assert split_events[0].train is action_train
+assert split_events[0].winner is action_wagons[0]
+assert split_events[0].after == 1
+assert split_frame.just_stopped == () and split_frame.coupled == ()
+assert action_session.trains == [split_events[0].front, split_events[0].rear]
+assert any(action_wagons[0] in part.state.consist.wagons
+           for part in action_session.trains)
+assert action_session.execute_plan_decouples() == [], "解挂动作只能消费一次"
+print("✅ ㉑ 计划折返与‘车头后第 n 位解挂’由 GameSession 原子执行并循环步进")
 
 print("\n全部通过")

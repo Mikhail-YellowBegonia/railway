@@ -24,7 +24,7 @@ Q21-2 锚点是"条目的路径限定"）。这是纯模型解析器：确定性
 `edges` / `total_cost` / `start_offset` / `end_offset`，`remaining_to_goal`
 即 `total_cost - start_offset - end_offset`；P3 只再加"减去停车提前量
 `stop_before_m`"（连挂驶向用）并做首边匹配（`route = edges[1:]`，与
-`GameLoop._apply_route_result` 现成逻辑同构）。
+与计划执行层的路径接入逻辑同构）。
 
 **无锚点时与现有寻路同解**：锚点为空 ⇒ 直接委托 `find_path_from_point`，
 行为与右键寻路一字不差（`tests/test_plan_path.py` 有等价断言）。
@@ -172,7 +172,7 @@ def resolve_plan_item(
     )
     start_directed: DirectedEdge = (start.edge_id, start.direction)
 
-    # ── 无锚点：直接委托现有入口，保证与右键寻路一字不差 ──────────────
+    # ── 无锚点：直接使用基础路径解析，保证默认计划路径稳定 ──────────────
     if not item.anchors:
         result = find_path_from_point(
             network,

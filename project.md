@@ -1,5 +1,10 @@
 # 火车驾驶游戏
 
+> 当前 Demo 已冻结。架构整顿和维护顺序以
+> [`docs/maintenance_plan.md`](docs/maintenance_plan.md) 与
+> [`docs/architecture/current.md`](docs/architecture/current.md) 为准；本文保留
+> 早期项目概览和领域约定，不承载当前进度。
+
 ## 技术栈
 - Python >= 3.11, uv, pygame-ce 2.5.7
 - MVC 架构: model / view / controller

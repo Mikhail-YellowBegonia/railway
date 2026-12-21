@@ -1,5 +1,5 @@
 > **历史修复记录（非现行规格）**：本文记录寻路问题的修复历程。当前行为以
-> `model/pathfinding.py`、测试脚本和 `docs/roadmap.md` 为准；本文不承载当前进度。
+> `model/pathfinding.py`、测试脚本和 `docs/architecture/current.md` 为准；本文不承载当前进度。
 
 # 寻路系统调试记录
 

@@ -59,6 +59,17 @@ class TrainDispatcher:
         self.signals = signals
         self.block_manager = block_manager
 
+    def replace_world(
+        self,
+        network: RailNetwork,
+        signals: SignalTable,
+        block_manager: BlockManager,
+    ) -> None:
+        """Atomically retarget dispatch to a newly loaded runtime world."""
+        self.network = network
+        self.signals = signals
+        self.block_manager = block_manager
+
     def tick(
         self,
         train: TrainEntity,
@@ -81,7 +92,7 @@ class TrainDispatcher:
         # 对方占用的受保护区间，授权直接给到目标停点（remaining_to_goal），
         # 由 update 的 min(remaining, authority) + stop_before 保证不压目标车钩。
         # holding（信号前等待）状态在此分支按剩余授权直接恢复，不再依赖 block
-        # 续约。partner 是同会话显式设置（K/右键吸附）；会话重载后由
+        # 续约。partner 由计划执行显式设置；会话重载后由
         # model/session.rebuild_couple_partners 按 goal 几何一次性重建（运行时
         # 引用不落盘）——**不做每帧几何猜测**，否则"普通寻路碰巧把 goal 设在
         # 别人车钩处"的第三方会被误豁免（回归安全网 tests/test_couple_ui.py）。
