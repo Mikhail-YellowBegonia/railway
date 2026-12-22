@@ -8,6 +8,8 @@ import {
 import { TopologicalRouteSolver, type RouteSolver } from "./dispatch/solver.js";
 import { RouteConsumer } from "./motion/consumer.js";
 import type { RoutePlan } from "./routing/pathfinder.js";
+import { OccupancyIndex } from "./signal/occupancy.js";
+import { SignalSystem } from "./signal/system.js";
 import type { WorldMap } from "./track/map.js";
 import { PhysicalLayer } from "./track/physical.js";
 import { TopologyGraph } from "./track/topology.js";
@@ -40,6 +42,7 @@ export interface SimulationEngineOptions {
   readonly resolver?: NounResolver;
   readonly solver?: RouteSolver;
   readonly defaultSpeed?: number;
+  readonly deadlockWindowTicks?: number;
 }
 
 /**
@@ -51,6 +54,8 @@ export class SimulationEngine {
   readonly registry: WagonRegistry;
   private physical: PhysicalLayer;
   private topology: TopologyGraph;
+  private signals: SignalSystem;
+  private readonly deadlockWindowTicks?: number;
   private readonly resolver: NounResolver;
   private readonly solver: RouteSolver;
   private readonly defaultSpeed: number;
@@ -67,6 +72,15 @@ export class SimulationEngine {
     this.registry = options.registry ?? new WagonRegistry();
     this.physical = PhysicalLayer.buildFrom(this.map);
     this.topology = TopologyGraph.buildFrom(this.map, this.physical);
+    if (options.deadlockWindowTicks !== undefined) {
+      this.deadlockWindowTicks = options.deadlockWindowTicks;
+    }
+    this.signals = SignalSystem.buildFrom(
+      this.map,
+      this.physical,
+      this.deadlockWindowTicks !== undefined ? { windowTicks: this.deadlockWindowTicks } : undefined,
+    );
+    this.signals.update(OccupancyIndex.buildFrom(this.registry), false);
     this.resolver = options.resolver ?? identityNounResolver;
     this.solver = options.solver ?? new TopologicalRouteSolver();
     this.defaultSpeed = options.defaultSpeed ?? 15;
@@ -92,6 +106,11 @@ export class SimulationEngine {
   getTopology(): TopologyGraph {
     this.syncMapIfNeeded();
     return this.topology;
+  }
+
+  getSignals(): SignalSystem {
+    this.syncMapIfNeeded();
+    return this.signals;
   }
 
   dispatch(cmd: SimCommand): CommandResult {
@@ -140,6 +159,12 @@ export class SimulationEngine {
     this._simTime += dt;
     this._tickCount += 1;
     const events: SimEvent[] = [];
+
+    // Gate #1: Evaluate signal aspects & update O(1) deadlock stats before motion
+    this.signals.update(OccupancyIndex.buildFrom(this.registry), true);
+    const signalOverlay = this.signals.createRoutingOverlay();
+    const signalStopCheck = (trackId: TrackId, dir: 1 | -1, fromS: number, toS: number) =>
+      this.signals.findBlockingSignalS(trackId, dir, fromS, toS);
 
     const consists = deriveAllConsists(this.registry);
     const liveKeys = new Set(consists.map((c) => c.key));
@@ -320,8 +345,8 @@ export class SimulationEngine {
           continue;
         }
 
-        // Step 2: RouteTicket -> RoutePlan
-        const solved = this.solver.solve(intent.ticket, this.physical, this.topology);
+        // Step 2: RouteTicket -> RoutePlan (with oneWay signal overlay)
+        const solved = this.solver.solve(intent.ticket, this.physical, this.topology, signalOverlay);
         if (!solved.ok) {
           this.emitErrorOnce(consist.key, solved.errorKind, solved.reason, events);
           continue;
@@ -345,7 +370,13 @@ export class SimulationEngine {
       const job = this.activeJobs.get(consist.key);
       if (!job) continue;
 
-      const stepEvents = job.consumer.step(dt, this._simTime, this.registry, this.physical);
+      const stepEvents = job.consumer.step(
+        dt,
+        this._simTime,
+        this.registry,
+        this.physical,
+        signalStopCheck,
+      );
       events.push(...stepEvents);
 
       if (job.consumer.status === "arrived") {
@@ -392,6 +423,8 @@ export class SimulationEngine {
       }
     }
 
+    // Refresh aspects post-motion (without double-counting EWMA stats) so snapshots are up to date
+    this.signals.update(OccupancyIndex.buildFrom(this.registry), false);
     return events;
   }
 
@@ -412,12 +445,13 @@ export class SimulationEngine {
     }
 
     return {
-      staticWorld: this.physical.toStaticSnapshot(),
+      staticWorld: this.physical.toStaticSnapshot(this.signals.toStaticSnapshots(this.physical)),
       frame: {
         simTime: this._simTime,
         tickCount: this._tickCount,
         paused: this._paused,
         wagons: buildWagonSnapshots(this.registry, this.physical),
+        signals: this.signals.toFrameSnapshots(),
         activeRoutes,
       },
     };
@@ -427,8 +461,14 @@ export class SimulationEngine {
     if (this.map.revision === this.topology.revision) {
       return;
     }
+    const prevScores = this.signals.exportScores();
     this.physical = PhysicalLayer.buildFrom(this.map);
     this.topology = TopologyGraph.buildFrom(this.map, this.physical);
+    this.signals = SignalSystem.buildFrom(this.map, this.physical, {
+      ...(this.deadlockWindowTicks !== undefined ? { windowTicks: this.deadlockWindowTicks } : {}),
+      previousScores: prevScores,
+    });
+    this.signals.update(OccupancyIndex.buildFrom(this.registry), false);
     for (const [key, job] of this.activeJobs.entries()) {
       if (job.ticket.topologyRevision !== this.topology.revision) {
         this.activeJobs.delete(key);

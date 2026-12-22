@@ -1,4 +1,4 @@
-import { createDefaultLogicalOverlay, type LogicalOverlay } from "../routing/logical.js";
+import { composeOverlays, createDefaultLogicalOverlay, type LogicalOverlay } from "../routing/logical.js";
 import { planPointToPointRoute, type RoutePlan, type TrackPoint } from "../routing/pathfinder.js";
 import type { PhysicalLayer } from "../track/physical.js";
 import type { TopologyGraph } from "../track/topology.js";
@@ -19,6 +19,7 @@ export interface RouteSolver {
     ticket: RouteTicket,
     physical: PhysicalLayer,
     topology: TopologyGraph,
+    extraOverlay?: LogicalOverlay,
   ): SolveResult;
 }
 
@@ -33,7 +34,12 @@ export class TopologicalRouteSolver implements RouteSolver {
     ticket: RouteTicket,
     physical: PhysicalLayer,
     topology: TopologyGraph,
+    extraOverlay?: LogicalOverlay,
   ): SolveResult {
+    const effectiveOverlay = extraOverlay
+      ? composeOverlays(this.overlay, extraOverlay)
+      : this.overlay;
+
     if (ticket.goal.kind === "couple-candidates") {
       // Rule 1 & 2: COUPLE forbids reversal and must reach ONE AND ONLY ONE exposed end.
       const reachable: Array<{ port: CouplerPort; route: RoutePlan }> = [];
@@ -44,7 +50,7 @@ export class TopologicalRouteSolver implements RouteSolver {
           ticket.start,
           candidate.approachPoint,
           { allowReversal: false },
-          this.overlay,
+          effectiveOverlay,
         );
         if (route) {
           reachable.push({ port: candidate.port, route });
@@ -86,7 +92,7 @@ export class TopologicalRouteSolver implements RouteSolver {
       ticket.start,
       goalPoint,
       { allowReversal: ticket.allowReversal },
-      this.overlay,
+      effectiveOverlay,
     );
     if (!route) {
       return {

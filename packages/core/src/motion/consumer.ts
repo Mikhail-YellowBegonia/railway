@@ -5,7 +5,14 @@ import { applyConsistTrail, deriveConsistForWagon, reverseConsist } from "../wag
 import type { WagonRegistry } from "../wagon/registry.js";
 import { advanceTrail, type TrailSegment } from "../wagon/trail.js";
 
-export type ConsumerStatus = "moving" | "arrived" | "blocked";
+export type ConsumerStatus = "moving" | "waiting-signal" | "arrived" | "blocked";
+
+export type SignalStopCheck = (
+  trackId: TrackId,
+  direction: Direction,
+  fromS: number,
+  toS: number,
+) => number | null;
 
 type ExecStep =
   | {
@@ -67,9 +74,10 @@ export class RouteConsumer {
     simTime: number,
     registry: WagonRegistry,
     physical: PhysicalLayer,
+    signalStopCheck?: SignalStopCheck,
   ): SimEvent[] {
     const events: SimEvent[] = [];
-    if (this._status !== "moving" || dt <= 0) {
+    if ((this._status !== "moving" && this._status !== "waiting-signal") || dt <= 0) {
       return events;
     }
 
@@ -85,21 +93,46 @@ export class RouteConsumer {
           this.steps.shift();
           continue;
         }
-        const advance = Math.min(budget, rem);
-        const nextS = next.direction === 1 ? next.currentS + advance : next.currentS - advance;
+        const plannedAdvance = Math.min(budget, rem);
+        const plannedNextS =
+          next.direction === 1
+            ? next.currentS + plannedAdvance
+            : next.currentS - plannedAdvance;
 
+        const stopS = signalStopCheck
+          ? signalStopCheck(next.trackId, next.direction, next.currentS, plannedNextS)
+          : null;
+
+        if (stopS !== null) {
+          const advance = Math.abs(stopS - next.currentS);
+          if (advance > EPS) {
+            const appended: TrailSegment = {
+              trackId: next.trackId,
+              direction: next.direction,
+              startS: next.currentS,
+              endS: stopS,
+            };
+            const updatedTrail = advanceTrail(consist.trail, [appended], consist.totalLength);
+            applyConsistTrail(consist, updatedTrail);
+            next.currentS = stopS;
+          }
+          this._status = "waiting-signal";
+          return events;
+        }
+
+        this._status = "moving";
         const appended: TrailSegment = {
           trackId: next.trackId,
           direction: next.direction,
           startS: next.currentS,
-          endS: nextS,
+          endS: plannedNextS,
         };
         const updatedTrail = advanceTrail(consist.trail, [appended], consist.totalLength);
         applyConsistTrail(consist, updatedTrail);
         consist = deriveConsistForWagon(registry, this.anchorWagonId);
 
-        next.currentS = nextS;
-        budget -= advance;
+        next.currentS = plannedNextS;
+        budget -= plannedAdvance;
         if (Math.abs(next.endS - next.currentS) <= EPS) {
           this.steps.shift();
         }

@@ -56,7 +56,28 @@ export function renderSnapshot(
     }
   }
 
-  // 2. Dynamic wagons (oriented wireframe boxes + physical front nose marker)
+  // 2. Trackside signals (red/green dot + one-way ring)
+  const aspectById = new Map(snapshot.frame.signals.map((s) => [s.id, s]));
+  for (const sig of snapshot.staticWorld.signals) {
+    const dyn = aspectById.get(sig.id);
+    const sp = camera.project(
+      { x: sig.position.x, y: sig.position.y, z: sig.position.z + (camera.mode === "3D" ? 3 : 0) },
+      width,
+      height,
+    );
+    if (!sp.visible) continue;
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = dyn?.aspect === "RED" ? "#ff4d4f" : "#3ddc84";
+    ctx.fill();
+    if (sig.oneWay) {
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+
+  // 3. Dynamic wagons (oriented wireframe boxes + physical front nose marker)
   for (const wagon of snapshot.frame.wagons) {
     drawWagonWireframe(ctx, width, height, camera, wagon);
   }

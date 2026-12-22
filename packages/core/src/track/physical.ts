@@ -115,13 +115,14 @@ export class PhysicalLayer {
     };
   }
 
-  toStaticSnapshot(): StaticWorldSnapshot {
+  toStaticSnapshot(signals: readonly import("../types.js").StaticSignalSnapshot[] = []): StaticWorldSnapshot {
     return {
       revision: this.revision,
       tracks: this.allTracks().map((t) => ({
         id: t.id,
         points: t.points,
       })),
+      signals,
     };
   }
 }

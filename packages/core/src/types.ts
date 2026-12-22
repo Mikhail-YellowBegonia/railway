@@ -10,10 +10,10 @@ export type TrackId = Brand<number, "TrackId">;
 export type TopoNodeId = Brand<number, "TopoNodeId">;
 export type TopoEdgeId = Brand<number, "TopoEdgeId">;
 export type WagonId = Brand<number, "WagonId">;
-export type PoiId = Brand<number, "PoiId">;
 export type SignalId = Brand<number, "SignalId">;
-export type PlanId = Brand<number, "PlanId">;
 export type TicketId = Brand<number, "TicketId">;
+export type BlockId = Brand<number, "BlockId">;
+export type LogicalSegmentId = Brand<number, "LogicalSegmentId">;
 
 export type Direction = 1 | -1;
 
@@ -39,14 +39,31 @@ export type PlanOrder =
   | { readonly verb: "SLEEP" }
   | { readonly verb: "AWAKE"; readonly target?: WagonId };
 
+export type SignalAspect = "GREEN" | "RED";
+
 export interface StaticTrackSnapshot {
   readonly id: TrackId;
   readonly points: readonly Vec3[];
 }
 
+export interface StaticSignalSnapshot {
+  readonly id: SignalId;
+  readonly trackId: TrackId;
+  readonly position: Vec3;
+  readonly heading: Vec3;
+  readonly oneWay: boolean;
+}
+
 export interface StaticWorldSnapshot {
   readonly revision: number;
   readonly tracks: readonly StaticTrackSnapshot[];
+  readonly signals: readonly StaticSignalSnapshot[];
+}
+
+export interface SignalFrameSnapshot {
+  readonly id: SignalId;
+  readonly aspect: SignalAspect;
+  readonly openDutyRatio: number;
 }
 
 export interface WagonFrameSnapshot {
@@ -63,6 +80,7 @@ export interface DynamicFrameSnapshot {
   readonly tickCount: number;
   readonly paused: boolean;
   readonly wagons: readonly WagonFrameSnapshot[];
+  readonly signals: readonly SignalFrameSnapshot[];
   readonly activeRoutes: readonly {
     readonly consistKey: string;
     readonly trackIds: readonly TrackId[];

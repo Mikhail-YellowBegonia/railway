@@ -1,4 +1,4 @@
-import type { Brand, Direction, PoiId, TrackId, Vec3 } from "../types.js";
+import type { Brand, Direction, SignalId, TrackId, Vec3 } from "../types.js";
 
 export type MapNodeId = Brand<number, "MapNodeId">;
 export type TrackEnd = "A" | "B";
@@ -35,12 +35,17 @@ export interface JunctionConnection {
   readonly portB: TrackPort;
 }
 
-export interface MapPoi {
-  readonly id: PoiId;
-  readonly name: string;
+/**
+ * Static trackside signal anchored on a PhysicalTrack without splitting it.
+ * `oneWay = false`: back-transparent (ignored from opposite direction).
+ * `oneWay = true`: back-impassable (blocks opposite-direction traversal & routing).
+ */
+export interface MapSignal {
+  readonly id: SignalId;
   readonly trackId: TrackId;
   readonly s: number;
   readonly direction: Direction;
+  readonly oneWay: boolean;
 }
 
 /**
@@ -51,12 +56,12 @@ export interface MapPoi {
 export class WorldMap {
   private nextNodeId = 1;
   private nextTrackId = 1;
-  private nextPoiId = 1;
+  private nextSignalId = 1;
   private _revision = 0;
 
   private readonly nodes = new Map<MapNodeId, MapNode>();
   private readonly tracks = new Map<TrackId, MapTrack>();
-  private readonly pois = new Map<PoiId, MapPoi>();
+  private readonly signals = new Map<SignalId, MapSignal>();
   private readonly connectionsByNode = new Map<MapNodeId, JunctionConnection[]>();
 
   get revision(): number {
@@ -134,15 +139,26 @@ export class WorldMap {
     return this.connectAtNode(nodeId, portA, portB);
   }
 
-  addPoi(name: string, trackId: TrackId, s: number, direction: Direction): MapPoi {
+  addSignal(
+    trackId: TrackId,
+    s: number,
+    direction: Direction,
+    options?: { oneWay?: boolean },
+  ): MapSignal {
     if (!this.tracks.has(trackId)) {
       throw new Error(`Track ${trackId} does not exist`);
     }
-    const id = this.nextPoiId++ as PoiId;
-    const poi: MapPoi = { id, name, trackId, s, direction };
-    this.pois.set(id, poi);
+    const id = this.nextSignalId++ as SignalId;
+    const signal: MapSignal = {
+      id,
+      trackId,
+      s,
+      direction,
+      oneWay: options?.oneWay ?? false,
+    };
+    this.signals.set(id, signal);
     this._revision++;
-    return poi;
+    return signal;
   }
 
   getNode(id: MapNodeId): MapNode | undefined {
@@ -153,8 +169,8 @@ export class WorldMap {
     return this.tracks.get(id);
   }
 
-  getPoi(id: PoiId): MapPoi | undefined {
-    return this.pois.get(id);
+  getSignal(id: SignalId): MapSignal | undefined {
+    return this.signals.get(id);
   }
 
   allNodes(): readonly MapNode[] {
@@ -165,8 +181,8 @@ export class WorldMap {
     return [...this.tracks.values()];
   }
 
-  allPois(): readonly MapPoi[] {
-    return [...this.pois.values()];
+  allSignals(): readonly MapSignal[] {
+    return [...this.signals.values()];
   }
 
   getExplicitConnections(nodeId: MapNodeId): readonly JunctionConnection[] {
