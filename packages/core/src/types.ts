@@ -33,13 +33,11 @@ export function formatHexId(id: number): string {
  */
 export type PlanOrder =
   | { readonly verb: "GOTO"; readonly target: TopoNodeId }
-  | {
-      readonly verb: "COUPLE";
-      readonly target: { readonly wagonId: WagonId; readonly end: "front" | "rear" };
-    }
-  | { readonly verb: "DECOUPLE"; readonly keepLeading: number }
+  | { readonly verb: "COUPLE"; readonly target: WagonId }
+  | { readonly verb: "DECOUPLE"; readonly offset: number }
   | { readonly verb: "REVERSE" }
-  | { readonly verb: "WAIT_COUPLE" };
+  | { readonly verb: "SLEEP" }
+  | { readonly verb: "AWAKE"; readonly target?: WagonId };
 
 export interface StaticTrackSnapshot {
   readonly id: TrackId;

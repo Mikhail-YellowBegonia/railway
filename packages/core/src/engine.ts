@@ -1,7 +1,6 @@
 import {
   advancePlanCursor,
   buildPlanStepIntent,
-  currentOrder,
   identityNounResolver,
   type NounResolver,
   type RouteTicket,
@@ -26,12 +25,13 @@ import {
   deriveConsistForWagon,
   reverseConsist,
 } from "./wagon/consist.js";
-import { WagonRegistry } from "./wagon/registry.js";
+import { WagonRegistry, type CouplerPort } from "./wagon/registry.js";
 
 interface ActiveJob {
   readonly ticket: RouteTicket;
   readonly route: RoutePlan;
   readonly consumer: RouteConsumer;
+  readonly couplePort?: CouplerPort;
 }
 
 export interface SimulationEngineOptions {
@@ -111,6 +111,7 @@ export class SimulationEngine {
         }
         wagon.plan = [...cmd.plan];
         wagon.planCursor = 0;
+        wagon.pendingAwake = null;
         const consist = deriveConsistForWagon(this.registry, wagon.id);
         this.activeJobs.delete(consist.key);
         this.reportedErrors.delete(consist.key);
@@ -156,6 +157,20 @@ export class SimulationEngine {
       }
 
       const consist = deriveConsistForWagon(this.registry, initialConsist.members[0]!.wagon.id);
+
+      // Rule 6: At most 1 awake control car per consist; abort immediately on conflict.
+      if (consist.hasAwakeConflict) {
+        this.activeJobs.delete(consist.key);
+        const ids = consist.awakeControlCars.map((w) => w.id).join(", ");
+        this.emitErrorOnce(
+          consist.key,
+          "CONSIST_CONFLICT",
+          `Consist ${consist.key} has multiple awake control cars: [${ids}]`,
+          events,
+        );
+        continue;
+      }
+
       const existingJob = this.activeJobs.get(consist.key);
 
       if (!existingJob) {
@@ -167,7 +182,12 @@ export class SimulationEngine {
           this.resolver,
         );
 
-        if (intent.kind === "idle" || intent.kind === "wait-couple") {
+        if (intent.kind === "idle") {
+          continue;
+        }
+
+        if (intent.kind === "conflict") {
+          this.emitErrorOnce(consist.key, "CONSIST_CONFLICT", intent.reason, events);
           continue;
         }
 
@@ -176,10 +196,32 @@ export class SimulationEngine {
           continue;
         }
 
+        if (intent.kind === "sleep") {
+          const active = consist.activeControlCar!;
+          active.awake = false;
+          advancePlanCursor(active);
+          this.reportedErrors.delete(consist.key);
+          events.push({
+            time: this._simTime,
+            kind: "SLEPT",
+            detail: `Control car ${active.id} entered SLEEP`,
+          });
+          continue;
+        }
+
+        if (intent.kind === "awake") {
+          // Rule 5: AWAKE arms a pending wake that takes effect on the subsequent DECOUPLE.
+          const active = consist.activeControlCar!;
+          active.pendingAwake = intent.target;
+          advancePlanCursor(active);
+          this.reportedErrors.delete(consist.key);
+          continue;
+        }
+
         if (intent.kind === "reverse") {
-          const winner = consist.controlWinner!;
+          const active = consist.activeControlCar!;
           reverseConsist(this.registry, consist.members[0]!.wagon.id);
-          advancePlanCursor(winner);
+          advancePlanCursor(active);
           this.reportedErrors.delete(consist.key);
           events.push({
             time: this._simTime,
@@ -190,53 +232,112 @@ export class SimulationEngine {
         }
 
         if (intent.kind === "decouple") {
-          const winner = consist.controlWinner!;
-          const { keepLeading } = intent;
-          if (keepLeading < 1 || keepLeading >= consist.members.length) {
+          const active = consist.activeControlCar!;
+          const { offset } = intent;
+
+          // Rule 3: offset is signed non-zero relative to active control car position
+          if (!Number.isInteger(offset) || offset === 0) {
             this.emitErrorOnce(
               consist.key,
               "PLAN_ERROR",
-              `Invalid DECOUPLE keepLeading=${keepLeading} for ${consist.members.length}-wagon consist`,
+              `Invalid DECOUPLE offset=${offset}: must be a non-zero integer`,
               events,
             );
             continue;
           }
-          const leftWagon = consist.members[keepLeading - 1]!.wagon;
-          const rightWagon = consist.members[keepLeading]!.wagon;
-          this.registry.decouple(leftWagon.id, rightWagon.id);
-          advancePlanCursor(winner);
-          this.reportedErrors.delete(consist.key);
-          for (const m of consist.members) {
-            handledWagons.add(m.wagon.id);
+
+          const locoIdx = consist.members.findIndex((m) => m.wagon.id === active.id);
+          const leftIdx = offset > 0 ? locoIdx + offset - 1 : locoIdx + offset;
+          const rightIdx = leftIdx + 1;
+
+          if (leftIdx < 0 || rightIdx >= consist.members.length) {
+            this.emitErrorOnce(
+              consist.key,
+              "PLAN_ERROR",
+              `DECOUPLE offset=${offset} out of range (locoIdx=${locoIdx}, count=${consist.members.length})`,
+              events,
+            );
+            continue;
           }
+
+          const leftWagon = consist.members[leftIdx]!.wagon;
+          const rightWagon = consist.members[rightIdx]!.wagon;
+          this.registry.decouple(leftWagon.id, rightWagon.id);
+          advancePlanCursor(active);
+          this.reportedErrors.delete(consist.key);
+
+          // Rule 5: Apply armed AWAKE to the detached half in the SAME tick.
+          const pendingAwake = active.pendingAwake;
+          active.pendingAwake = null;
+          if (pendingAwake !== null) {
+            const detachedSeed = offset > 0 ? rightWagon.id : leftWagon.id;
+            const detachedConsist = deriveConsistForWagon(this.registry, detachedSeed);
+            if (pendingAwake === "detached") {
+              const sleepers = detachedConsist.members
+                .map((m) => m.wagon)
+                .filter((w) => w.isControlCar && !w.awake);
+              if (sleepers.length === 1) {
+                sleepers[0]!.awake = true;
+                events.push({
+                  time: this._simTime,
+                  kind: "AWOKE",
+                  detail: `Control car ${sleepers[0]!.id} woke up on decouple`,
+                });
+              } else if (sleepers.length > 1) {
+                this.emitErrorOnce(
+                  detachedConsist.key,
+                  "CONSIST_CONFLICT",
+                  `Ambiguous AWAKE: detached consist ${detachedConsist.key} has ${sleepers.length} sleeping control cars`,
+                  events,
+                );
+              }
+            } else {
+              const targetWagon = detachedConsist.members.find((m) => m.wagon.id === pendingAwake)?.wagon;
+              if (targetWagon && targetWagon.isControlCar) {
+                targetWagon.awake = true;
+                events.push({
+                  time: this._simTime,
+                  kind: "AWOKE",
+                  detail: `Control car ${targetWagon.id} woke up on decouple`,
+                });
+              } else {
+                this.emitErrorOnce(
+                  detachedConsist.key,
+                  "PLAN_ERROR",
+                  `AWAKE target wagon ${pendingAwake} not found as control car in detached consist`,
+                  events,
+                );
+              }
+            }
+          }
+
+          for (const m of consist.members) handledWagons.add(m.wagon.id);
           events.push({
             time: this._simTime,
             kind: "DECOUPLED",
-            detail: `Consist ${consist.key} decoupled between ${leftWagon.id} and ${rightWagon.id}`,
+            detail: `Consist ${consist.key} decoupled between ${leftWagon.id} and ${rightWagon.id} (offset=${offset})`,
           });
           continue;
         }
 
         // Step 2: RouteTicket -> RoutePlan
-        const route = this.solver.solve(intent.ticket, this.physical, this.topology);
-        if (!route) {
-          this.emitErrorOnce(
-            consist.key,
-            "ROUTE_ERROR",
-            `No topological route for ticket ${intent.ticket.id} (consist ${consist.key})`,
-            events,
-          );
+        const solved = this.solver.solve(intent.ticket, this.physical, this.topology);
+        if (!solved.ok) {
+          this.emitErrorOnce(consist.key, solved.errorKind, solved.reason, events);
           continue;
         }
 
         this.reportedErrors.delete(consist.key);
         const consumer = new RouteConsumer(
           intent.ticket.anchorWagonId,
-          route,
+          solved.route,
           this.physical,
           this.defaultSpeed,
         );
-        const job: ActiveJob = { ticket: intent.ticket, route, consumer };
+        const job: ActiveJob =
+          solved.couplePort !== undefined
+            ? { ticket: intent.ticket, route: solved.route, consumer, couplePort: solved.couplePort }
+            : { ticket: intent.ticket, route: solved.route, consumer };
         this.activeJobs.set(consist.key, job);
       }
 
@@ -251,29 +352,38 @@ export class SimulationEngine {
         this.activeJobs.delete(consist.key);
         const controlWagon = this.registry.getWagon(job.ticket.controlWagonId);
 
-        if (job.ticket.coupleTarget) {
-          const target = job.ticket.coupleTarget;
+        if (job.couplePort) {
+          const target = job.couplePort;
           const updatedConsist = deriveConsistForWagon(this.registry, job.ticket.anchorWagonId);
           const targetConsist = deriveConsistForWagon(this.registry, target.wagonId);
 
-          // If target consist's control winner is waiting on WAIT_COUPLE, advance it upon coupling.
-          const targetWinner = targetConsist.controlWinner;
-          if (targetWinner && currentOrder(targetWinner)?.verb === "WAIT_COUPLE") {
-            advancePlanCursor(targetWinner);
-          }
-
+          // Drop any active job on the target consist before merging
+          this.activeJobs.delete(targetConsist.key);
           this.registry.couple(updatedConsist.leadingEnd, target);
+
           if (controlWagon) {
             advancePlanCursor(controlWagon);
           }
-          for (const m of updatedConsist.members) handledWagons.add(m.wagon.id);
-          for (const m of targetConsist.members) handledWagons.add(m.wagon.id);
+
+          const merged = deriveConsistForWagon(this.registry, job.ticket.anchorWagonId);
+          for (const m of merged.members) handledWagons.add(m.wagon.id);
 
           events.push({
             time: this._simTime,
             kind: "COUPLED",
             detail: `Consist ${updatedConsist.key} coupled to wagon ${target.wagonId} (${target.end})`,
           });
+
+          // Rule 6: Immediate non-fatal error if merged consist now has > 1 awake control car
+          if (merged.hasAwakeConflict) {
+            const ids = merged.awakeControlCars.map((w) => w.id).join(", ");
+            this.emitErrorOnce(
+              merged.key,
+              "CONSIST_CONFLICT",
+              `Consist ${merged.key} formed with multiple awake control cars: [${ids}]`,
+              events,
+            );
+          }
         } else if (controlWagon) {
           advancePlanCursor(controlWagon);
         }
@@ -319,7 +429,6 @@ export class SimulationEngine {
     }
     this.physical = PhysicalLayer.buildFrom(this.map);
     this.topology = TopologyGraph.buildFrom(this.map, this.physical);
-    // Invalidate routes solved against an older topology revision.
     for (const [key, job] of this.activeJobs.entries()) {
       if (job.ticket.topologyRevision !== this.topology.revision) {
         this.activeJobs.delete(key);

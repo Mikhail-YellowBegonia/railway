@@ -29,7 +29,9 @@ export interface Wagon {
   readonly id: WagonId;
   readonly length: number;
   readonly isControlCar: boolean;
-  readonly priority: number;
+  awake: boolean;
+  /** Armed by AWAKE command; takes effect on the subsequent DECOUPLE in the same tick. */
+  pendingAwake: WagonId | "detached" | null;
   physicalSpan: readonly TrailSegment[];
   plan: readonly PlanOrder[];
   planCursor: number;
@@ -38,7 +40,7 @@ export interface Wagon {
 export interface SpawnWagonOptions {
   readonly length: number;
   readonly isControlCar?: boolean;
-  readonly priority?: number;
+  readonly awake?: boolean;
   readonly plan?: readonly PlanOrder[];
   readonly physicalSpan: readonly TrailSegment[];
 }
@@ -66,11 +68,13 @@ export class WagonRegistry {
     }
 
     const id = this.nextWagonId++ as WagonId;
+    const isControlCar = options.isControlCar ?? false;
     const wagon: Wagon = {
       id,
       length: options.length,
-      isControlCar: options.isControlCar ?? false,
-      priority: options.priority ?? 0,
+      isControlCar,
+      awake: isControlCar ? (options.awake ?? true) : false,
+      pendingAwake: null,
       physicalSpan: span,
       plan: options.plan ? [...options.plan] : [],
       planCursor: 0,

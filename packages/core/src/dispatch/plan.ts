@@ -1,7 +1,7 @@
 import type { TrackPoint } from "../routing/pathfinder.js";
 import type { Direction, PlanOrder, TicketId, TopoNodeId, WagonId } from "../types.js";
-import type { ConsistView } from "../wagon/consist.js";
-import type { CouplerEnd, Wagon, WagonRegistry } from "../wagon/registry.js";
+import { deriveConsistForWagon, type ConsistView } from "../wagon/consist.js";
+import type { CouplerPort, Wagon, WagonRegistry } from "../wagon/registry.js";
 
 /**
  * Runtime Noun -> directed Topology target resolver.
@@ -15,9 +15,18 @@ export const identityNounResolver: NounResolver = {
   resolveGotoTarget: (noun) => noun,
 };
 
+export interface CoupleCandidate {
+  readonly port: CouplerPort;
+  readonly approachPoint: TrackPoint;
+}
+
 export type TicketGoal =
   | { readonly kind: "topo-node"; readonly nodeId: TopoNodeId }
-  | { readonly kind: "track-point"; readonly point: TrackPoint };
+  | {
+      readonly kind: "couple-candidates";
+      readonly targetWagonId: WagonId;
+      readonly candidates: readonly CoupleCandidate[];
+    };
 
 export interface RouteTicket {
   readonly id: TicketId;
@@ -28,14 +37,15 @@ export interface RouteTicket {
   readonly goal: TicketGoal;
   readonly allowReversal: boolean;
   readonly topologyRevision: number;
-  readonly coupleTarget?: { readonly wagonId: WagonId; readonly end: CouplerEnd };
 }
 
 export type PlanStepIntent =
   | { readonly kind: "idle" }
-  | { readonly kind: "wait-couple" }
+  | { readonly kind: "conflict"; readonly reason: string }
   | { readonly kind: "reverse" }
-  | { readonly kind: "decouple"; readonly keepLeading: number }
+  | { readonly kind: "sleep" }
+  | { readonly kind: "awake"; readonly target: WagonId | "detached" }
+  | { readonly kind: "decouple"; readonly offset: number }
   | { readonly kind: "ticket"; readonly ticket: RouteTicket }
   | { readonly kind: "error"; readonly reason: string };
 
@@ -59,25 +69,36 @@ export function buildPlanStepIntent(
   nextTicketId: () => TicketId,
   resolver: NounResolver = identityNounResolver,
 ): PlanStepIntent {
-  const winner = consist.controlWinner;
-  if (!winner || winner.plan.length === 0) {
+  if (consist.hasAwakeConflict) {
+    const ids = consist.awakeControlCars.map((w) => w.id).join(", ");
+    return {
+      kind: "conflict",
+      reason: `Consist ${consist.key} has multiple awake control cars: [${ids}]`,
+    };
+  }
+
+  const active = consist.activeControlCar;
+  if (!active || active.plan.length === 0) {
     return { kind: "idle" };
   }
 
-  const order = currentOrder(winner);
+  const order = currentOrder(active);
   if (!order) {
     return { kind: "idle" };
   }
 
   switch (order.verb) {
-    case "WAIT_COUPLE":
-      return { kind: "wait-couple" };
+    case "SLEEP":
+      return { kind: "sleep" };
+
+    case "AWAKE":
+      return { kind: "awake", target: order.target ?? "detached" };
 
     case "REVERSE":
       return { kind: "reverse" };
 
     case "DECOUPLE":
-      return { kind: "decouple", keepLeading: order.keepLeading };
+      return { kind: "decouple", offset: order.offset };
 
     case "GOTO": {
       const resolvedNodeId = resolver.resolveGotoTarget(order.target);
@@ -87,7 +108,7 @@ export function buildPlanStepIntent(
           id: nextTicketId(),
           consistKey: consist.key,
           anchorWagonId: consist.members[0]!.wagon.id,
-          controlWagonId: winner.id,
+          controlWagonId: active.id,
           start: consist.headPoint,
           goal: { kind: "topo-node", nodeId: resolvedNodeId },
           allowReversal: true,
@@ -97,19 +118,30 @@ export function buildPlanStepIntent(
     }
 
     case "COUPLE": {
-      const { wagonId: targetWagonId, end: targetEnd } = order.target;
+      const targetWagonId = order.target;
       if (consist.members.some((m) => m.wagon.id === targetWagonId)) {
-        return { kind: "error", reason: `Target wagon ${targetWagonId} is already in consist ${consist.key}` };
+        return {
+          kind: "error",
+          reason: `Target wagon ${targetWagonId} is already in consist ${consist.key}`,
+        };
       }
       if (!registry.getWagon(targetWagonId)) {
         return { kind: "error", reason: `Target wagon ${targetWagonId} does not exist` };
       }
-      if (registry.getLinkAt(targetWagonId, targetEnd)) {
-        return { kind: "error", reason: `Target coupler (${targetWagonId}, ${targetEnd}) is already occupied` };
-      }
 
-      const targetPoint = registry.getWagonCouplerPoint(targetWagonId, targetEnd);
-      const approachDir: Direction = targetPoint.outwardDir === 1 ? -1 : 1;
+      const targetConsist = deriveConsistForWagon(registry, targetWagonId);
+      const exposedPorts: readonly CouplerPort[] = [
+        targetConsist.leadingEnd,
+        targetConsist.trailingEnd,
+      ];
+      const candidates: CoupleCandidate[] = exposedPorts.map((port) => {
+        const pt = registry.getWagonCouplerPoint(port.wagonId, port.end);
+        const approachDir: Direction = pt.outwardDir === 1 ? -1 : 1;
+        return {
+          port,
+          approachPoint: { trackId: pt.trackId, s: pt.s, direction: approachDir },
+        };
+      });
 
       return {
         kind: "ticket",
@@ -117,19 +149,12 @@ export function buildPlanStepIntent(
           id: nextTicketId(),
           consistKey: consist.key,
           anchorWagonId: consist.members[0]!.wagon.id,
-          controlWagonId: winner.id,
+          controlWagonId: active.id,
           start: consist.headPoint,
-          goal: {
-            kind: "track-point",
-            point: {
-              trackId: targetPoint.trackId,
-              s: targetPoint.s,
-              direction: approachDir,
-            },
-          },
-          allowReversal: true,
+          goal: { kind: "couple-candidates", targetWagonId, candidates },
+          // Rule 1: COUPLE forbids mid-route reversal.
+          allowReversal: false,
           topologyRevision,
-          coupleTarget: { wagonId: targetWagonId, end: targetEnd },
         },
       };
     }

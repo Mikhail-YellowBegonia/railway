@@ -45,14 +45,14 @@ describe("Week 2: wagon-centric consist & constant-speed consumer", () => {
     const w1 = registry.spawnWagonOnTrack(physical, tRoot.id, 80, 1, {
       length: 20,
       isControlCar: true,
-      priority: 1,
+      awake: true,
     });
     // w2 physically reversed (-1): front at 40, rear at 60 -> couples its rear to w1.rear (60)
     const w2 = registry.spawnWagonOnTrack(physical, tRoot.id, 40, -1, { length: 20 });
     const w3 = registry.spawnWagonOnTrack(physical, tRoot.id, 40, 1, {
       length: 20,
       isControlCar: true,
-      priority: 5,
+      awake: false,
     });
 
     registry.couple({ wagonId: w1.id, end: "rear" }, { wagonId: w2.id, end: "rear" });
@@ -185,21 +185,20 @@ describe("Week 2: wagon-centric consist & constant-speed consumer", () => {
     expect(trailLength(c.physicalSpan)).toBeCloseTo(40, 5);
   });
 
-  it("handles head-to-head coupling, decoupling, and deterministic control winner selection with zero displacement", () => {
+  it("handles head-to-head coupling, decoupling, and single-awake invariant with zero displacement", () => {
     const { physical, tRoot } = buildTurnoutWorld();
     const registry = new WagonRegistry();
 
-    // w1: [20, 40] facing +1 (front at 40)
-    // w2: [60, 40] facing -1 (front at 40) -> touching w1 front-to-front!
+    // w1: [20, 40] facing +1 (awake); w2: [60, 40] facing -1 (sleeping) -> touching front-to-front
     const w1 = registry.spawnWagonOnTrack(physical, tRoot.id, 40, 1, {
       length: 20,
       isControlCar: true,
-      priority: 2,
+      awake: true,
     });
     const w2 = registry.spawnWagonOnTrack(physical, tRoot.id, 40, -1, {
       length: 20,
       isControlCar: true,
-      priority: 2,
+      awake: false,
     });
 
     const before = buildWagonSnapshots(registry, physical);
@@ -208,8 +207,8 @@ describe("Week 2: wagon-centric consist & constant-speed consumer", () => {
     const merged = deriveConsistForWagon(registry, w1.id);
     expect(merged.members.length).toBe(2);
     expect(merged.totalLength).toBeCloseTo(40, 6);
-    // Tie-break on equal priority -> smaller wagonId wins
-    expect(merged.controlWinner?.id).toBe(w1.id);
+    expect(merged.hasAwakeConflict).toBe(false);
+    expect(merged.activeControlCar?.id).toBe(w1.id);
 
     const afterCouple = buildWagonSnapshots(registry, physical);
     for (const snap of before) {

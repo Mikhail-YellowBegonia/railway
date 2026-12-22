@@ -2,7 +2,12 @@ import { createDefaultLogicalOverlay, type LogicalOverlay } from "../routing/log
 import { planPointToPointRoute, type RoutePlan, type TrackPoint } from "../routing/pathfinder.js";
 import type { PhysicalLayer } from "../track/physical.js";
 import type { TopologyGraph } from "../track/topology.js";
+import type { CouplerPort } from "../wagon/registry.js";
 import type { RouteTicket } from "./plan.js";
+
+export type SolveResult =
+  | { readonly ok: true; readonly route: RoutePlan; readonly couplePort?: CouplerPort }
+  | { readonly ok: false; readonly errorKind: "ROUTE_ERROR" | "COUPLE_ERROR"; readonly reason: string };
 
 /**
  * Step 2 of the dispatch pipeline: RouteTicket -> RoutePlan.
@@ -14,7 +19,7 @@ export interface RouteSolver {
     ticket: RouteTicket,
     physical: PhysicalLayer,
     topology: TopologyGraph,
-  ): RoutePlan | null;
+  ): SolveResult;
 }
 
 export class TopologicalRouteSolver implements RouteSolver {
@@ -28,12 +33,54 @@ export class TopologicalRouteSolver implements RouteSolver {
     ticket: RouteTicket,
     physical: PhysicalLayer,
     topology: TopologyGraph,
-  ): RoutePlan | null {
-    const goalPoint = resolveGoalPoint(ticket, physical, topology);
-    if (!goalPoint) {
-      return null;
+  ): SolveResult {
+    if (ticket.goal.kind === "couple-candidates") {
+      // Rule 1 & 2: COUPLE forbids reversal and must reach ONE AND ONLY ONE exposed end.
+      const reachable: Array<{ port: CouplerPort; route: RoutePlan }> = [];
+      for (const candidate of ticket.goal.candidates) {
+        const route = planPointToPointRoute(
+          physical,
+          topology,
+          ticket.start,
+          candidate.approachPoint,
+          { allowReversal: false },
+          this.overlay,
+        );
+        if (route) {
+          reachable.push({ port: candidate.port, route });
+        }
+      }
+
+      if (reachable.length === 0) {
+        return {
+          ok: false,
+          errorKind: "COUPLE_ERROR",
+          reason: `COUPLE failed: neither exposed end of target wagon ${ticket.goal.targetWagonId} is reachable without reversal`,
+        };
+      }
+      if (reachable.length > 1) {
+        return {
+          ok: false,
+          errorKind: "COUPLE_ERROR",
+          reason: `COUPLE ambiguous: both exposed ends of target wagon ${ticket.goal.targetWagonId} are reachable without reversal`,
+        };
+      }
+      return {
+        ok: true,
+        route: reachable[0]!.route,
+        couplePort: reachable[0]!.port,
+      };
     }
-    return planPointToPointRoute(
+
+    const goalPoint = resolveNodeGoalPoint(ticket.goal.nodeId, physical, topology);
+    if (!goalPoint) {
+      return {
+        ok: false,
+        errorKind: "ROUTE_ERROR",
+        reason: `Target topology node ${ticket.goal.nodeId} does not exist`,
+      };
+    }
+    const route = planPointToPointRoute(
       physical,
       topology,
       ticket.start,
@@ -41,25 +88,26 @@ export class TopologicalRouteSolver implements RouteSolver {
       { allowReversal: ticket.allowReversal },
       this.overlay,
     );
+    if (!route) {
+      return {
+        ok: false,
+        errorKind: "ROUTE_ERROR",
+        reason: `No topological route for ticket ${ticket.id} (consist ${ticket.consistKey})`,
+      };
+    }
+    return { ok: true, route };
   }
 }
 
-function resolveGoalPoint(
-  ticket: RouteTicket,
+function resolveNodeGoalPoint(
+  nodeId: number,
   physical: PhysicalLayer,
   topology: TopologyGraph,
 ): TrackPoint | null {
-  if (ticket.goal.kind === "track-point") {
-    return ticket.goal.point;
-  }
-  const node = topology.getNode(ticket.goal.nodeId);
-  if (!node) {
-    return null;
-  }
+  const node = topology.getNode(nodeId as never);
+  if (!node) return null;
   const track = physical.getTrack(node.trackId);
-  if (!track) {
-    return null;
-  }
+  if (!track) return null;
   const s =
     node.role === "entry"
       ? node.direction === 1
@@ -68,10 +116,5 @@ function resolveGoalPoint(
       : node.direction === 1
         ? track.length
         : 0;
-
-  return {
-    trackId: node.trackId,
-    s,
-    direction: node.direction,
-  };
+  return { trackId: node.trackId, s, direction: node.direction };
 }

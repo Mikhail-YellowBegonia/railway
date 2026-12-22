@@ -32,7 +32,11 @@ export interface ConsistView {
   readonly leadingEnd: CouplerPort;
   readonly trailingEnd: CouplerPort;
   readonly totalLength: number;
-  readonly controlWinner: Wagon | null;
+  /** All control cars currently awake in this consist (invariant: at most 1). */
+  readonly awakeControlCars: readonly Wagon[];
+  /** Unique awake control car when awakeControlCars.length === 1; otherwise null. */
+  readonly activeControlCar: Wagon | null;
+  readonly hasAwakeConflict: boolean;
   /** Exact tail -> head occupied 1D trail across PhysicalTracks. */
   readonly trail: readonly TrailSegment[];
   readonly headPoint: { readonly trackId: TrackId; readonly s: number; readonly direction: Direction };
@@ -121,18 +125,15 @@ export function deriveConsistForWagon(registry: WagonRegistry, startWagonId: Wag
   const headSample = sampleTrailFromHead(trail, 0);
   const tailSample = sampleTrailFromHead(trail, totalLength);
 
-  // 6. Control winner: highest priority, tie-break by smallest wagonId
-  let controlWinner: Wagon | null = null;
+  // 6. Awake control car invariant: at most 1 awake control car per consist (no competition)
+  const awakeControlCars: Wagon[] = [];
   for (const { wagon } of members) {
-    if (!wagon.isControlCar) continue;
-    if (
-      !controlWinner ||
-      wagon.priority > controlWinner.priority ||
-      (wagon.priority === controlWinner.priority && wagon.id < controlWinner.id)
-    ) {
-      controlWinner = wagon;
+    if (wagon.isControlCar && wagon.awake) {
+      awakeControlCars.push(wagon);
     }
   }
+  const hasAwakeConflict = awakeControlCars.length > 1;
+  const activeControlCar = awakeControlCars.length === 1 ? awakeControlCars[0]! : null;
 
   const sortedIds = [...component].sort((a, b) => a - b);
   const key = sortedIds.map((id) => id.toString(16).toUpperCase().padStart(4, "0")).join("-");
@@ -143,7 +144,9 @@ export function deriveConsistForWagon(registry: WagonRegistry, startWagonId: Wag
     leadingEnd,
     trailingEnd,
     totalLength,
-    controlWinner,
+    awakeControlCars,
+    activeControlCar,
+    hasAwakeConflict,
     trail,
     headPoint: headSample,
     tailPoint: tailSample,

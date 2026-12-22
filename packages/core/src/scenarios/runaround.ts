@@ -64,7 +64,7 @@ export function createRunAroundDemo(): RunAroundDemoHandle {
   const loco = registry.spawnWagonOnTrack(physical, tEastMainline.id, 60, -1, {
     length: 20,
     isControlCar: true,
-    priority: 10,
+    awake: true,
   });
   const freightA = registry.spawnWagonOnTrack(physical, tEastMainline.id, 80, -1, { length: 20 });
   const freightB = registry.spawnWagonOnTrack(physical, tEastMainline.id, 100, -1, { length: 20 });
@@ -79,7 +79,6 @@ export function createRunAroundDemo(): RunAroundDemoHandle {
   // Directed Topology Node targets (identity NounResolver)
   const platformWestExit = topology.getExitNode(tPlatform.id, -1)!;
   const westHeadshuntEnd = topology.getExitNode(tWestHeadshunt.id, -1)!;
-  const loopEastExit = topology.getExitNode(tLoop.id, 1)!;
   const eastMainlineEnd = topology.getExitNode(tEastMainline.id, 1)!;
 
   engine.dispatch({
@@ -87,10 +86,12 @@ export function createRunAroundDemo(): RunAroundDemoHandle {
     wagonId: loco.id,
     plan: [
       { verb: "GOTO", target: platformWestExit },
-      { verb: "DECOUPLE", keepLeading: 1 },
+      { verb: "DECOUPLE", offset: 1 },
       { verb: "GOTO", target: westHeadshuntEnd },
-      { verb: "GOTO", target: loopEastExit },
-      { verb: "COUPLE", target: { wagonId: freightB.id, end: "rear" } },
+      { verb: "GOTO", target: eastMainlineEnd },
+      { verb: "REVERSE" },
+      { verb: "COUPLE", target: freightB.id },
+      { verb: "REVERSE" },
       { verb: "GOTO", target: eastMainlineEnd },
     ],
   });

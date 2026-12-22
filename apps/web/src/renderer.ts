@@ -97,10 +97,10 @@ function drawWagonWireframe(
   const fz = fwd.z * halfL;
 
   const bottomCorners: [Vec3, Vec3, Vec3, Vec3] = [
-    { x: pos.x + fx + rx, y: pos.y + fy + ry, z: pos.z },
-    { x: pos.x + fx - rx, y: pos.y + fy - ry, z: pos.z },
-    { x: pos.x - fx - rx, y: pos.y - fy - ry, z: pos.z },
-    { x: pos.x - fx + rx, y: pos.y - fy + ry, z: pos.z },
+    { x: pos.x + fx + rx, y: pos.y + fy + ry, z: pos.z + fz },
+    { x: pos.x + fx - rx, y: pos.y + fy - ry, z: pos.z + fz },
+    { x: pos.x - fx - rx, y: pos.y - fy - ry, z: pos.z - fz },
+    { x: pos.x - fx + rx, y: pos.y - fy + ry, z: pos.z - fz },
   ];
 
   ctx.strokeStyle = isControlCar ? "#f5a524" : "#66b2ff";
@@ -122,11 +122,11 @@ function drawWagonWireframe(
     }
   }
 
-  // Physical front nose indicator
+  // Physical front nose indicator (kept inside wagon length so coupled cars do not overlap)
   const nose: Vec3 = {
-    x: pos.x + fx * 1.15,
-    y: pos.y + fy * 1.15,
-    z: pos.z + fz * 1.15 + (camera.mode === "3D" ? WAGON_HEIGHT / 2 : 0),
+    x: pos.x + fx * 0.85,
+    y: pos.y + fy * 0.85,
+    z: pos.z + fz * 0.85 + (camera.mode === "3D" ? WAGON_HEIGHT / 2 : 0),
   };
   const centerTop: Vec3 = {
     x: pos.x,
