@@ -62,6 +62,7 @@ export interface WagonFrameSnapshot {
 
 export interface DynamicFrameSnapshot {
   readonly simTime: number;
+  readonly tickCount: number;
   readonly paused: boolean;
   readonly wagons: readonly WagonFrameSnapshot[];
   readonly activeRoutes: readonly {

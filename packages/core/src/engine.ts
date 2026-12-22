@@ -59,6 +59,7 @@ export class SimulationEngine {
   private readonly reportedErrors = new Map<string, string>();
   private nextTicketId = 1;
   private _simTime = 0;
+  private _tickCount = 0;
   private _paused = false;
 
   constructor(options: SimulationEngineOptions) {
@@ -73,6 +74,10 @@ export class SimulationEngine {
 
   get simTime(): number {
     return this._simTime;
+  }
+
+  get tickCount(): number {
+    return this._tickCount;
   }
 
   get paused(): boolean {
@@ -118,9 +123,21 @@ export class SimulationEngine {
     if (this._paused || dt <= 0) {
       return [];
     }
+    return this.executeTick(dt);
+  }
 
+  /** Advance exactly one fixed-dt tick even when paused (for step-by-step debugging). */
+  stepOnce(dt: number): SimEvent[] {
+    if (dt <= 0) {
+      return [];
+    }
+    return this.executeTick(dt);
+  }
+
+  private executeTick(dt: number): SimEvent[] {
     this.syncMapIfNeeded();
     this._simTime += dt;
+    this._tickCount += 1;
     const events: SimEvent[] = [];
 
     const consists = deriveAllConsists(this.registry);
@@ -288,6 +305,7 @@ export class SimulationEngine {
       staticWorld: this.physical.toStaticSnapshot(),
       frame: {
         simTime: this._simTime,
+        tickCount: this._tickCount,
         paused: this._paused,
         wagons: buildWagonSnapshots(this.registry, this.physical),
         activeRoutes,

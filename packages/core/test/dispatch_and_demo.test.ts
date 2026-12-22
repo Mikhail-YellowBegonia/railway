@@ -153,4 +153,29 @@ describe("Week 3: 3-step dispatch pipeline & complex 3D Demo", () => {
     // Snapshot must be pure JSON-serializable for light frontend boundary
     expect(() => JSON.stringify(snapAfter)).not.toThrow();
   });
+
+  it("supports paused single-tick stepOnce with identical fixed-dt determinism", () => {
+    const d1 = createRunAroundDemo();
+    const d2 = createRunAroundDemo();
+    const fixedDt = 0.05;
+
+    // d1 runs continuously for 40 ticks
+    for (let i = 0; i < 40; i++) {
+      d1.engine.tick(fixedDt);
+    }
+
+    // d2 is paused and stepped 40 times via stepOnce
+    d2.engine.dispatch({ type: "SET_PAUSED", paused: true });
+    expect(d2.engine.tick(fixedDt)).toEqual([]);
+    for (let i = 0; i < 40; i++) {
+      d2.engine.stepOnce(fixedDt);
+    }
+
+    const s1 = d1.engine.getSnapshot();
+    const s2 = d2.engine.getSnapshot();
+    expect(s1.frame.tickCount).toBe(40);
+    expect(s2.frame.tickCount).toBe(40);
+    expect(s2.frame.paused).toBe(true);
+    expect(s2.frame.wagons).toEqual(s1.frame.wagons);
+  });
 });
