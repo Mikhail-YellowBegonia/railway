@@ -32,6 +32,7 @@ export interface Wagon {
   readonly priority: number;
   physicalSpan: readonly TrailSegment[];
   plan: readonly PlanOrder[];
+  planCursor: number;
 }
 
 export interface SpawnWagonOptions {
@@ -72,6 +73,7 @@ export class WagonRegistry {
       priority: options.priority ?? 0,
       physicalSpan: span,
       plan: options.plan ? [...options.plan] : [],
+      planCursor: 0,
     };
     this.wagons.set(id, wagon);
     this.leadingEndPref.set(id, { wagonId: id, end: "front" });

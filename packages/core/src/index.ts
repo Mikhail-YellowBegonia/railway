@@ -9,3 +9,7 @@ export * from "./wagon/trail.js";
 export * from "./wagon/registry.js";
 export * from "./wagon/consist.js";
 export * from "./motion/consumer.js";
+export * from "./dispatch/plan.js";
+export * from "./dispatch/solver.js";
+export * from "./engine.js";
+export * from "./scenarios/runaround.js";

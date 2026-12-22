@@ -13,6 +13,7 @@ export type WagonId = Brand<number, "WagonId">;
 export type PoiId = Brand<number, "PoiId">;
 export type SignalId = Brand<number, "SignalId">;
 export type PlanId = Brand<number, "PlanId">;
+export type TicketId = Brand<number, "TicketId">;
 
 export type Direction = 1 | -1;
 
@@ -31,9 +32,12 @@ export function formatHexId(id: number): string {
  * No DSL, no conditionals.
  */
 export type PlanOrder =
-  | { readonly verb: "GOTO"; readonly target: PoiId }
-  | { readonly verb: "COUPLE"; readonly target: PoiId }
-  | { readonly verb: "DECOUPLE"; readonly count: number }
+  | { readonly verb: "GOTO"; readonly target: TopoNodeId }
+  | {
+      readonly verb: "COUPLE";
+      readonly target: { readonly wagonId: WagonId; readonly end: "front" | "rear" };
+    }
+  | { readonly verb: "DECOUPLE"; readonly keepLeading: number }
   | { readonly verb: "REVERSE" }
   | { readonly verb: "WAIT_COUPLE" };
 
@@ -58,7 +62,13 @@ export interface WagonFrameSnapshot {
 
 export interface DynamicFrameSnapshot {
   readonly simTime: number;
+  readonly paused: boolean;
   readonly wagons: readonly WagonFrameSnapshot[];
+  readonly activeRoutes: readonly {
+    readonly consistKey: string;
+    readonly trackIds: readonly TrackId[];
+    readonly status: string;
+  }[];
 }
 
 export interface WorldSnapshot {
@@ -67,7 +77,9 @@ export interface WorldSnapshot {
 }
 
 export type SimCommand =
-  | { readonly type: "NOOP" };
+  | { readonly type: "NOOP" }
+  | { readonly type: "SET_PAUSED"; readonly paused: boolean }
+  | { readonly type: "ASSIGN_PLAN"; readonly wagonId: WagonId; readonly plan: readonly PlanOrder[] };
 
 export interface CommandResult {
   readonly ok: boolean;

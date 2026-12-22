@@ -1,0 +1,343 @@
+import {
+  advancePlanCursor,
+  buildPlanStepIntent,
+  currentOrder,
+  identityNounResolver,
+  type NounResolver,
+  type RouteTicket,
+} from "./dispatch/plan.js";
+import { TopologicalRouteSolver, type RouteSolver } from "./dispatch/solver.js";
+import { RouteConsumer } from "./motion/consumer.js";
+import type { RoutePlan } from "./routing/pathfinder.js";
+import type { WorldMap } from "./track/map.js";
+import { PhysicalLayer } from "./track/physical.js";
+import { TopologyGraph } from "./track/topology.js";
+import type {
+  CommandResult,
+  SimCommand,
+  SimEvent,
+  TicketId,
+  TrackId,
+  WorldSnapshot,
+} from "./types.js";
+import {
+  buildWagonSnapshots,
+  deriveAllConsists,
+  deriveConsistForWagon,
+  reverseConsist,
+} from "./wagon/consist.js";
+import { WagonRegistry } from "./wagon/registry.js";
+
+interface ActiveJob {
+  readonly ticket: RouteTicket;
+  readonly route: RoutePlan;
+  readonly consumer: RouteConsumer;
+}
+
+export interface SimulationEngineOptions {
+  readonly map: WorldMap;
+  readonly registry?: WagonRegistry;
+  readonly resolver?: NounResolver;
+  readonly solver?: RouteSolver;
+  readonly defaultSpeed?: number;
+}
+
+/**
+ * Headless simulation engine exposing the 3 lightweight frontend boundaries:
+ *   dispatch(cmd) / tick(dt) / getSnapshot()
+ */
+export class SimulationEngine {
+  readonly map: WorldMap;
+  readonly registry: WagonRegistry;
+  private physical: PhysicalLayer;
+  private topology: TopologyGraph;
+  private readonly resolver: NounResolver;
+  private readonly solver: RouteSolver;
+  private readonly defaultSpeed: number;
+
+  private readonly activeJobs = new Map<string, ActiveJob>();
+  private readonly reportedErrors = new Map<string, string>();
+  private nextTicketId = 1;
+  private _simTime = 0;
+  private _paused = false;
+
+  constructor(options: SimulationEngineOptions) {
+    this.map = options.map;
+    this.registry = options.registry ?? new WagonRegistry();
+    this.physical = PhysicalLayer.buildFrom(this.map);
+    this.topology = TopologyGraph.buildFrom(this.map, this.physical);
+    this.resolver = options.resolver ?? identityNounResolver;
+    this.solver = options.solver ?? new TopologicalRouteSolver();
+    this.defaultSpeed = options.defaultSpeed ?? 15;
+  }
+
+  get simTime(): number {
+    return this._simTime;
+  }
+
+  get paused(): boolean {
+    return this._paused;
+  }
+
+  getPhysical(): PhysicalLayer {
+    this.syncMapIfNeeded();
+    return this.physical;
+  }
+
+  getTopology(): TopologyGraph {
+    this.syncMapIfNeeded();
+    return this.topology;
+  }
+
+  dispatch(cmd: SimCommand): CommandResult {
+    switch (cmd.type) {
+      case "NOOP":
+        return { ok: true };
+      case "SET_PAUSED":
+        this._paused = cmd.paused;
+        return { ok: true };
+      case "ASSIGN_PLAN": {
+        const wagon = this.registry.getWagon(cmd.wagonId);
+        if (!wagon) {
+          return { ok: false, message: `Wagon ${cmd.wagonId} not found` };
+        }
+        if (!wagon.isControlCar) {
+          return { ok: false, message: `Wagon ${cmd.wagonId} is not a control car` };
+        }
+        wagon.plan = [...cmd.plan];
+        wagon.planCursor = 0;
+        const consist = deriveConsistForWagon(this.registry, wagon.id);
+        this.activeJobs.delete(consist.key);
+        this.reportedErrors.delete(consist.key);
+        return { ok: true };
+      }
+    }
+  }
+
+  tick(dt: number): SimEvent[] {
+    if (this._paused || dt <= 0) {
+      return [];
+    }
+
+    this.syncMapIfNeeded();
+    this._simTime += dt;
+    const events: SimEvent[] = [];
+
+    const consists = deriveAllConsists(this.registry);
+    const liveKeys = new Set(consists.map((c) => c.key));
+    for (const key of this.activeJobs.keys()) {
+      if (!liveKeys.has(key)) {
+        this.activeJobs.delete(key);
+      }
+    }
+
+    const handledWagons = new Set<number>();
+
+    for (const initialConsist of consists) {
+      if (initialConsist.members.some((m) => handledWagons.has(m.wagon.id))) {
+        continue;
+      }
+
+      const consist = deriveConsistForWagon(this.registry, initialConsist.members[0]!.wagon.id);
+      const existingJob = this.activeJobs.get(consist.key);
+
+      if (!existingJob) {
+        const intent = buildPlanStepIntent(
+          consist,
+          this.registry,
+          this.topology.revision,
+          () => this.nextTicketId++ as TicketId,
+          this.resolver,
+        );
+
+        if (intent.kind === "idle" || intent.kind === "wait-couple") {
+          continue;
+        }
+
+        if (intent.kind === "error") {
+          this.emitErrorOnce(consist.key, "PLAN_ERROR", intent.reason, events);
+          continue;
+        }
+
+        if (intent.kind === "reverse") {
+          const winner = consist.controlWinner!;
+          reverseConsist(this.registry, consist.members[0]!.wagon.id);
+          advancePlanCursor(winner);
+          this.reportedErrors.delete(consist.key);
+          events.push({
+            time: this._simTime,
+            kind: "REVERSED",
+            detail: `Consist ${consist.key} reversed by plan`,
+          });
+          continue;
+        }
+
+        if (intent.kind === "decouple") {
+          const winner = consist.controlWinner!;
+          const { keepLeading } = intent;
+          if (keepLeading < 1 || keepLeading >= consist.members.length) {
+            this.emitErrorOnce(
+              consist.key,
+              "PLAN_ERROR",
+              `Invalid DECOUPLE keepLeading=${keepLeading} for ${consist.members.length}-wagon consist`,
+              events,
+            );
+            continue;
+          }
+          const leftWagon = consist.members[keepLeading - 1]!.wagon;
+          const rightWagon = consist.members[keepLeading]!.wagon;
+          this.registry.decouple(leftWagon.id, rightWagon.id);
+          advancePlanCursor(winner);
+          this.reportedErrors.delete(consist.key);
+          for (const m of consist.members) {
+            handledWagons.add(m.wagon.id);
+          }
+          events.push({
+            time: this._simTime,
+            kind: "DECOUPLED",
+            detail: `Consist ${consist.key} decoupled between ${leftWagon.id} and ${rightWagon.id}`,
+          });
+          continue;
+        }
+
+        // Step 2: RouteTicket -> RoutePlan
+        const route = this.solver.solve(intent.ticket, this.physical, this.topology);
+        if (!route) {
+          this.emitErrorOnce(
+            consist.key,
+            "ROUTE_ERROR",
+            `No topological route for ticket ${intent.ticket.id} (consist ${consist.key})`,
+            events,
+          );
+          continue;
+        }
+
+        this.reportedErrors.delete(consist.key);
+        const consumer = new RouteConsumer(
+          intent.ticket.anchorWagonId,
+          route,
+          this.physical,
+          this.defaultSpeed,
+        );
+        const job: ActiveJob = { ticket: intent.ticket, route, consumer };
+        this.activeJobs.set(consist.key, job);
+      }
+
+      // Step 3: RoutePlan -> Motion consumption
+      const job = this.activeJobs.get(consist.key);
+      if (!job) continue;
+
+      const stepEvents = job.consumer.step(dt, this._simTime, this.registry, this.physical);
+      events.push(...stepEvents);
+
+      if (job.consumer.status === "arrived") {
+        this.activeJobs.delete(consist.key);
+        const controlWagon = this.registry.getWagon(job.ticket.controlWagonId);
+
+        if (job.ticket.coupleTarget) {
+          const target = job.ticket.coupleTarget;
+          const updatedConsist = deriveConsistForWagon(this.registry, job.ticket.anchorWagonId);
+          const targetConsist = deriveConsistForWagon(this.registry, target.wagonId);
+
+          // If target consist's control winner is waiting on WAIT_COUPLE, advance it upon coupling.
+          const targetWinner = targetConsist.controlWinner;
+          if (targetWinner && currentOrder(targetWinner)?.verb === "WAIT_COUPLE") {
+            advancePlanCursor(targetWinner);
+          }
+
+          this.registry.couple(updatedConsist.leadingEnd, target);
+          if (controlWagon) {
+            advancePlanCursor(controlWagon);
+          }
+          for (const m of updatedConsist.members) handledWagons.add(m.wagon.id);
+          for (const m of targetConsist.members) handledWagons.add(m.wagon.id);
+
+          events.push({
+            time: this._simTime,
+            kind: "COUPLED",
+            detail: `Consist ${updatedConsist.key} coupled to wagon ${target.wagonId} (${target.end})`,
+          });
+        } else if (controlWagon) {
+          advancePlanCursor(controlWagon);
+        }
+      } else if (job.consumer.status === "blocked") {
+        this.activeJobs.delete(consist.key);
+      }
+    }
+
+    return events;
+  }
+
+  getSnapshot(): WorldSnapshot {
+    this.syncMapIfNeeded();
+    const activeRoutes: Array<{
+      readonly consistKey: string;
+      readonly trackIds: readonly TrackId[];
+      readonly status: string;
+    }> = [];
+
+    for (const [consistKey, job] of this.activeJobs.entries()) {
+      activeRoutes.push({
+        consistKey,
+        trackIds: extractRouteTrackIds(job.route),
+        status: job.consumer.status,
+      });
+    }
+
+    return {
+      staticWorld: this.physical.toStaticSnapshot(),
+      frame: {
+        simTime: this._simTime,
+        paused: this._paused,
+        wagons: buildWagonSnapshots(this.registry, this.physical),
+        activeRoutes,
+      },
+    };
+  }
+
+  private syncMapIfNeeded(): void {
+    if (this.map.revision === this.topology.revision) {
+      return;
+    }
+    this.physical = PhysicalLayer.buildFrom(this.map);
+    this.topology = TopologyGraph.buildFrom(this.map, this.physical);
+    // Invalidate routes solved against an older topology revision.
+    for (const [key, job] of this.activeJobs.entries()) {
+      if (job.ticket.topologyRevision !== this.topology.revision) {
+        this.activeJobs.delete(key);
+      }
+    }
+  }
+
+  private emitErrorOnce(
+    consistKey: string,
+    kind: string,
+    detail: string,
+    events: SimEvent[],
+  ): void {
+    const signature = `${kind}:${detail}`;
+    if (this.reportedErrors.get(consistKey) === signature) {
+      return;
+    }
+    this.reportedErrors.set(consistKey, signature);
+    events.push({ time: this._simTime, kind, detail });
+  }
+}
+
+function extractRouteTrackIds(route: RoutePlan): TrackId[] {
+  const ids: TrackId[] = [];
+  if (route.kind === "same-track") {
+    ids.push(route.segment.trackId);
+    return ids;
+  }
+  ids.push(route.headExit.trackId);
+  for (const edge of route.graphEdges) {
+    if (edge.kind === "track" && ids[ids.length - 1] !== edge.trackId) {
+      ids.push(edge.trackId);
+    }
+  }
+  if (ids[ids.length - 1] !== route.tailApproach.trackId) {
+    ids.push(route.tailApproach.trackId);
+  }
+  return ids;
+}

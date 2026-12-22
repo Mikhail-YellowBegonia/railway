@@ -5,7 +5,7 @@ const canvas = document.getElementById("viewport") as HTMLCanvasElement | null;
 
 const emptySnapshot: WorldSnapshot = {
   staticWorld: { revision: 0, tracks: [] },
-  frame: { simTime: 0, wagons: [] },
+  frame: { simTime: 0, paused: false, wagons: [], activeRoutes: [] },
 };
 
 if (hud) {
