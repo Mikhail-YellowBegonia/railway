@@ -5,3 +5,7 @@ export * from "./track/physical.js";
 export * from "./track/topology.js";
 export * from "./routing/logical.js";
 export * from "./routing/pathfinder.js";
+export * from "./wagon/trail.js";
+export * from "./wagon/registry.js";
+export * from "./wagon/consist.js";
+export * from "./motion/consumer.js";
