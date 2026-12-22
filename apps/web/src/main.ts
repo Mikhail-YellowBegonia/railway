@@ -1,4 +1,4 @@
-import { createRunAroundDemo, type SimEvent } from "@railway/core";
+import { createRunAroundDemo, createSignalledLoopDemo, type SimEvent, type SimulationEngine } from "@railway/core";
 import { ViewportCamera } from "./camera.js";
 import { renderSnapshot } from "./renderer.js";
 
@@ -13,16 +13,23 @@ const btnPlay = document.getElementById("btn-play") as HTMLButtonElement;
 const btnStep = document.getElementById("btn-step") as HTMLButtonElement;
 const btnReset = document.getElementById("btn-reset") as HTMLButtonElement;
 const btnView = document.getElementById("btn-view") as HTMLButtonElement;
+const btnScenario = document.getElementById("btn-scenario") as HTMLButtonElement;
 const statusEl = document.getElementById("status") as HTMLSpanElement;
 const eventListEl = document.getElementById("event-list") as HTMLDivElement;
 const speedButtons = [...document.querySelectorAll<HTMLButtonElement>(".speed-btn")];
 
+type ScenarioKey = "runaround" | "signalled";
 const camera = new ViewportCamera();
-let demo = createRunAroundDemo();
+let scenarioKey: ScenarioKey = "runaround";
+let engine: SimulationEngine = createRunAroundDemo().engine;
 let speedMult = 1;
 let accumulator = 0;
 let lastFrameMs = performance.now();
 const eventLog: SimEvent[] = [];
+
+function createScenarioEngine(key: ScenarioKey): SimulationEngine {
+  return key === "runaround" ? createRunAroundDemo().engine : createSignalledLoopDemo().engine;
+}
 
 function appendEvents(events: readonly SimEvent[]): void {
   if (events.length === 0) return;
@@ -36,34 +43,40 @@ function appendEvents(events: readonly SimEvent[]): void {
 }
 
 function updateToolbar(): void {
-  const paused = demo.engine.paused;
+  const paused = engine.paused;
   btnPlay.textContent = paused ? "Play [Space]" : "Pause [Space]";
   btnView.textContent = `View: ${camera.mode} [V]`;
-  const snap = demo.engine.getSnapshot();
-  statusEl.textContent = `t=${snap.frame.simTime.toFixed(2)}s | tick=${snap.frame.tickCount} | ${(BASE_TPS * speedMult).toFixed(0)} TPS | wagons=${snap.frame.wagons.length}`;
+  btnScenario.textContent = scenarioKey === "runaround" ? "Demo: Run-Around" : "Demo: Signalled Loop";
+  const snap = engine.getSnapshot();
+  statusEl.textContent = `t=${snap.frame.simTime.toFixed(2)}s | tick=${snap.frame.tickCount} | ${(BASE_TPS * speedMult).toFixed(0)} TPS | wagons=${snap.frame.wagons.length} | sigs=${snap.frame.signals.length}`;
 }
 
 function togglePause(): void {
-  demo.engine.dispatch({ type: "SET_PAUSED", paused: !demo.engine.paused });
+  engine.dispatch({ type: "SET_PAUSED", paused: !engine.paused });
   accumulator = 0;
   updateToolbar();
 }
 
 function stepSingleTick(): void {
-  if (!demo.engine.paused) {
-    demo.engine.dispatch({ type: "SET_PAUSED", paused: true });
+  if (!engine.paused) {
+    engine.dispatch({ type: "SET_PAUSED", paused: true });
   }
   accumulator = 0;
-  appendEvents(demo.engine.stepOnce(FIXED_DT));
+  appendEvents(engine.stepOnce(FIXED_DT));
   updateToolbar();
 }
 
 function resetDemo(): void {
-  demo = createRunAroundDemo();
+  engine = createScenarioEngine(scenarioKey);
   accumulator = 0;
   eventLog.length = 0;
   eventListEl.innerHTML = "";
   updateToolbar();
+}
+
+function switchScenario(): void {
+  scenarioKey = scenarioKey === "runaround" ? "signalled" : "runaround";
+  resetDemo();
 }
 
 function toggleView(): void {
@@ -75,6 +88,7 @@ btnPlay.addEventListener("click", togglePause);
 btnStep.addEventListener("click", stepSingleTick);
 btnReset.addEventListener("click", resetDemo);
 btnView.addEventListener("click", toggleView);
+btnScenario.addEventListener("click", switchScenario);
 
 for (const btn of speedButtons) {
   btn.addEventListener("click", () => {
@@ -134,11 +148,11 @@ function loop(nowMs: number): void {
   const realDt = Math.min(0.1, (nowMs - lastFrameMs) / 1000);
   lastFrameMs = nowMs;
 
-  if (!demo.engine.paused) {
+  if (!engine.paused) {
     accumulator += realDt * speedMult;
     let ticks = 0;
     while (accumulator >= FIXED_DT && ticks < MAX_TICKS_PER_FRAME) {
-      appendEvents(demo.engine.tick(FIXED_DT));
+      appendEvents(engine.tick(FIXED_DT));
       accumulator -= FIXED_DT;
       ticks++;
     }
@@ -147,7 +161,7 @@ function loop(nowMs: number): void {
     }
   }
 
-  const snap = demo.engine.getSnapshot();
+  const snap = engine.getSnapshot();
   renderSnapshot(ctx, canvas.width, canvas.height, camera, snap);
   updateToolbar();
   requestAnimationFrame(loop);

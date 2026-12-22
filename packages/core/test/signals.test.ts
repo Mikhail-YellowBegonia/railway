@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createSignalledLoopDemo,
   deriveConsistForWagon,
   SimulationEngine,
   vec3,
@@ -182,5 +183,40 @@ describe("Gate #1: signals, LogicalSegment partitioning, occupancy & deadlock st
     const redRatio = engine.getSignals().getOpenDutyRatio(sig.id);
     expect(redRatio).toBeLessThan(0.05);
     expect(redRatio).toBeGreaterThanOrEqual(0);
+  });
+
+  it("runs the 2-train Signalled Loop demo with one-way routing, RED stop/resume, and deadlock telemetry", () => {
+    const demo = createSignalledLoopDemo();
+    const { engine, train2LocoId, signalIds } = demo;
+
+    // 4 physical tracks remain unsplit despite 6 signals
+    expect(engine.getPhysical().allTracks().length).toBe(4);
+    expect(engine.getSignals().allBlocks().length).toBe(6);
+
+    let sawWaitingSignal = false;
+    let sawError = false;
+    for (let i = 0; i < 120; i++) {
+      const events = engine.tick(0.25);
+      if (events.some((e) => e.kind.endsWith("ERROR") || e.kind === "CONSIST_CONFLICT")) {
+        sawError = true;
+      }
+      const snap = engine.getSnapshot();
+      if (snap.frame.activeRoutes.some((r) => r.status === "waiting-signal")) {
+        sawWaitingSignal = true;
+      }
+    }
+
+    expect(sawError).toBe(false);
+    expect(sawWaitingSignal).toBe(true);
+    // Trailing train resumed and completed past North onto South/West
+    expect(deriveConsistForWagon(engine.registry, train2LocoId).headPoint.trackId).not.toBe(
+      demo.tracks.north,
+    );
+    // Deadlock duty ratios are live and strictly within [0, 1]
+    for (const id of signalIds) {
+      const ratio = engine.getSignals().getOpenDutyRatio(id);
+      expect(ratio).toBeGreaterThanOrEqual(0);
+      expect(ratio).toBeLessThanOrEqual(1);
+    }
   });
 });

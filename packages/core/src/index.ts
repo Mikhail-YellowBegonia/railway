@@ -15,3 +15,4 @@ export * from "./signal/occupancy.js";
 export * from "./signal/system.js";
 export * from "./engine.js";
 export * from "./scenarios/runaround.js";
+export * from "./scenarios/signalled_loop.js";
