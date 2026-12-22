@@ -4,9 +4,15 @@ import type { ViewportCamera } from "./camera.js";
 const WAGON_WIDTH = 4.2;
 const WAGON_HEIGHT = 4.0;
 
+export interface OverlayToggles {
+  readonly showTopology: boolean;
+  readonly showLogical: boolean;
+}
+
 /**
  * Pure snapshot renderer: reads ONLY WorldSnapshot (3D Vec3 coordinates).
- * Supports both 2D wireframe and 3D perspective wireframe from the exact same data.
+ * Supports both 2D wireframe and 3D perspective wireframe from the exact same data,
+ * plus toggleable Topology and Logical debug overlays.
  */
 export function renderSnapshot(
   ctx: CanvasRenderingContext2D,
@@ -14,6 +20,7 @@ export function renderSnapshot(
   height: number,
   camera: ViewportCamera,
   snapshot: WorldSnapshot,
+  overlays: OverlayToggles = { showTopology: false, showLogical: true },
 ): void {
   ctx.fillStyle = "#10151c";
   ctx.fillRect(0, 0, width, height);
@@ -56,7 +63,63 @@ export function renderSnapshot(
     }
   }
 
-  // 2. Trackside signals (red/green dot + one-way ring)
+  // 1b. Optional Topology debug overlay (directed arrows, junctions, dead-end reversals)
+  if (overlays.showTopology && snapshot.staticWorld.topologyDebug) {
+    const topo = snapshot.staticWorld.topologyDebug;
+    ctx.strokeStyle = "#a78bfa";
+    ctx.lineWidth = 1.5;
+    for (const arrow of topo.trackArrows) {
+      drawLine3D(ctx, width, height, camera, arrow.from, arrow.to);
+      const tip = camera.project(arrow.to, width, height);
+      if (tip.visible) {
+        ctx.fillStyle = "#a78bfa";
+        ctx.fillRect(tip.x - 2, tip.y - 2, 4, 4);
+      }
+    }
+    for (const jp of topo.junctionNodes) {
+      const sp = camera.project(jp, width, height);
+      if (!sp.visible) continue;
+      ctx.strokeStyle = "#f472b6";
+      ctx.strokeRect(sp.x - 5, sp.y - 5, 10, 10);
+    }
+    for (const rp of topo.reversalNodes) {
+      const sp = camera.project(rp, width, height);
+      if (!sp.visible) continue;
+      ctx.fillStyle = "#fbbf24";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.fillText("R", sp.x - 3, sp.y - 6);
+    }
+  }
+
+  // 1c. Optional Logical debug overlay (occupied segments, PBS reserved paths, locked junctions)
+  if (overlays.showLogical && snapshot.frame.logicalDebug) {
+    const logic = snapshot.frame.logicalDebug;
+    for (const seg of logic.segments) {
+      if (seg.occupied) {
+        ctx.strokeStyle = "#ff7a45";
+        ctx.lineWidth = 4;
+        drawPolyline3D(ctx, width, height, camera, seg.points);
+      } else if (seg.reservedBy !== null) {
+        ctx.strokeStyle = "#22d3ee";
+        ctx.lineWidth = 3.5;
+        drawPolyline3D(ctx, width, height, camera, seg.points);
+      }
+    }
+    for (const lj of logic.lockedJunctions) {
+      const sp = camera.project(lj.position, width, height);
+      if (!sp.visible) continue;
+      ctx.beginPath();
+      ctx.moveTo(sp.x, sp.y - 6);
+      ctx.lineTo(sp.x + 6, sp.y);
+      ctx.lineTo(sp.x, sp.y + 6);
+      ctx.lineTo(sp.x - 6, sp.y);
+      ctx.closePath();
+      ctx.fillStyle = "#22d3ee";
+      ctx.fill();
+    }
+  }
+
+  // 2. Trackside signals (red/green dot + one-way ring + deadlock duty ratio when Logical is on)
   const aspectById = new Map(snapshot.frame.signals.map((s) => [s.id, s]));
   for (const sig of snapshot.staticWorld.signals) {
     const dyn = aspectById.get(sig.id);
@@ -74,6 +137,11 @@ export function renderSnapshot(
       ctx.strokeStyle = "#ffffff";
       ctx.lineWidth = 1;
       ctx.stroke();
+    }
+    if (overlays.showLogical && dyn) {
+      ctx.fillStyle = dyn.openDutyRatio < 0.2 ? "#ff7875" : "#9fb4cc";
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.fillText(`${Math.round(dyn.openDutyRatio * 100)}%`, sp.x + 6, sp.y + 3);
     }
   }
 

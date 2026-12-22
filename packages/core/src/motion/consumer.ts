@@ -7,12 +7,17 @@ import { advanceTrail, type TrailSegment } from "../wagon/trail.js";
 
 export type ConsumerStatus = "moving" | "waiting-signal" | "arrived" | "blocked";
 
+export type SignalGateDecision =
+  | { readonly action: "pass" }
+  | { readonly action: "stop"; readonly stopS: number }
+  | { readonly action: "reroute"; readonly route: RoutePlan };
+
 export type SignalStopCheck = (
   trackId: TrackId,
   direction: Direction,
   fromS: number,
   toS: number,
-) => number | null;
+) => SignalGateDecision;
 
 type ExecStep =
   | {
@@ -59,14 +64,34 @@ export class RouteConsumer {
     return this._status === "moving" ? this.speed : 0;
   }
 
-  remainingDistance(): number {
-    let total = 0;
+  remainingMoveSpans(): ReadonlyArray<{
+    readonly trackId: TrackId;
+    readonly direction: Direction;
+    readonly startS: number;
+    readonly endS: number;
+  }> {
+    const out: Array<{
+      readonly trackId: TrackId;
+      readonly direction: Direction;
+      readonly startS: number;
+      readonly endS: number;
+    }> = [];
     for (const step of this.steps) {
       if (step.kind === "move") {
-        total += Math.abs(step.endS - step.currentS);
+        out.push({
+          trackId: step.trackId,
+          direction: step.direction,
+          startS: step.currentS,
+          endS: step.endS,
+        });
       }
     }
-    return total;
+    return out;
+  }
+
+  replaceRoute(route: RoutePlan, physical: PhysicalLayer): void {
+    this.steps = flattenRoute(route, physical);
+    this._status = this.steps.length === 0 ? "arrived" : "moving";
   }
 
   step(
@@ -99,25 +124,31 @@ export class RouteConsumer {
             ? next.currentS + plannedAdvance
             : next.currentS - plannedAdvance;
 
-        const stopS = signalStopCheck
+        const decision: SignalGateDecision = signalStopCheck
           ? signalStopCheck(next.trackId, next.direction, next.currentS, plannedNextS)
-          : null;
+          : { action: "pass" };
 
-        if (stopS !== null) {
-          const advance = Math.abs(stopS - next.currentS);
+        if (decision.action === "stop") {
+          const advance = Math.abs(decision.stopS - next.currentS);
           if (advance > EPS) {
             const appended: TrailSegment = {
               trackId: next.trackId,
               direction: next.direction,
               startS: next.currentS,
-              endS: stopS,
+              endS: decision.stopS,
             };
             const updatedTrail = advanceTrail(consist.trail, [appended], consist.totalLength);
             applyConsistTrail(consist, updatedTrail);
-            next.currentS = stopS;
+            next.currentS = decision.stopS;
           }
           this._status = "waiting-signal";
           return events;
+        }
+
+        if (decision.action === "reroute") {
+          this.replaceRoute(decision.route, physical);
+          this._status = "moving";
+          continue;
         }
 
         this._status = "moving";

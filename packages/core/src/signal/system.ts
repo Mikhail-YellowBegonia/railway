@@ -1,9 +1,13 @@
 import type { LogicalOverlay } from "../routing/logical.js";
+import type { RoutePlan } from "../routing/pathfinder.js";
 import type { MapNodeId, MapSignal, TrackEnd, WorldMap } from "../track/map.js";
 import type { PhysicalLayer } from "../track/physical.js";
 import type {
   BlockId,
   Direction,
+  LockedJunctionDebugSnapshot,
+  LogicalDebugSnapshot,
+  LogicalSegmentDebugSnapshot,
   LogicalSegmentId,
   SignalAspect,
   SignalFrameSnapshot,
@@ -12,6 +16,7 @@ import type {
   TrackId,
 } from "../types.js";
 import type { OccupancyIndex } from "./occupancy.js";
+import type { ReservationTable } from "./reservation.js";
 
 export const DEFAULT_DEADLOCK_WINDOW_TICKS = 600;
 
@@ -248,9 +253,10 @@ export class SignalSystem {
   }
 
   /**
-   * Re-evaluate signal aspects from current OccupancyIndex and update O(1) EWMA deadlock score.
+   * Re-evaluate signal aspects from current OccupancyIndex (and optional PBS ReservationTable)
+   * and update O(1) EWMA deadlock score.
    */
-  update(occupancy: OccupancyIndex, advanceStats: boolean): void {
+  update(occupancy: OccupancyIndex, advanceStats: boolean, reservations?: ReservationTable): void {
     const occupiedBlocks = new Set<BlockId>();
     for (const seg of this.segments.values()) {
       if (occupiedBlocks.has(seg.blockId)) continue;
@@ -261,8 +267,9 @@ export class SignalSystem {
 
     const decay = (this.windowTicks - 1) / this.windowTicks;
     for (const state of this.states.values()) {
-      const isOccupied = state.aheadBlockId !== null && occupiedBlocks.has(state.aheadBlockId);
-      state.aspect = isOccupied ? "RED" : "GREEN";
+      const isGranted = reservations?.isSignalGranted(state.signal.id) ?? false;
+      const isBlockOccupied = state.aheadBlockId !== null && occupiedBlocks.has(state.aheadBlockId);
+      state.aspect = isGranted || !isBlockOccupied ? "GREEN" : "RED";
       if (advanceStats) {
         state.openScore = state.openScore * decay + (state.aspect === "GREEN" ? 1 : 0);
       }
@@ -328,8 +335,199 @@ export class SignalSystem {
     return stopS;
   }
 
+  /**
+   * Find the earliest signal encountered along a move from `fromS` to `toS` on `trackId`.
+   * Returns `{ signal, isForward }` for forward signals and back-impassable oneWay signals;
+   * ignores back-transparent signals in the opposite direction.
+   */
+  findEncounteredSignal(
+    trackId: TrackId,
+    direction: Direction,
+    fromS: number,
+    toS: number,
+  ): { readonly signal: MapSignal; readonly isForward: boolean } | null {
+    const sigs = this.signalsByTrack.get(trackId);
+    if (!sigs || sigs.length === 0) return null;
+
+    let best: { readonly signal: MapSignal; readonly isForward: boolean } | null = null;
+    for (const sig of sigs) {
+      const isForward = sig.direction === direction;
+      if (!isForward && !sig.oneWay) continue;
+
+      const inRange =
+        direction === 1
+          ? sig.s >= fromS - EPS && sig.s <= toS + EPS
+          : sig.s <= fromS + EPS && sig.s >= toS - EPS;
+      if (!inRange) continue;
+
+      if (
+        best === null ||
+        (direction === 1 ? sig.s < best.signal.s : sig.s > best.signal.s)
+      ) {
+        best = { signal: sig, isForward };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Slice the next `maxIntervals` (default n=1) signal-bounded horizon from a RoutePlan,
+   * returning all LogicalSegments and junction MapNodes (degree >= 3) to reserve atomically.
+   */
+  sliceRouteHorizon(
+    route: RoutePlan,
+    physical: PhysicalLayer,
+    map: WorldMap,
+    maxIntervals = 1,
+    skipStartSignalId?: SignalId,
+  ): { readonly segmentIds: LogicalSegmentId[]; readonly junctionNodeIds: MapNodeId[] } {
+    const segIds: LogicalSegmentId[] = [];
+    const seenSeg = new Set<LogicalSegmentId>();
+    const juncIds: MapNodeId[] = [];
+    const seenJunc = new Set<MapNodeId>();
+
+    const addSeg = (id: LogicalSegmentId) => {
+      if (!seenSeg.has(id)) {
+        seenSeg.add(id);
+        segIds.push(id);
+      }
+    };
+    const addJunc = (nodeId: MapNodeId) => {
+      if (map.getIncidentPorts(nodeId).length >= 3 && !seenJunc.has(nodeId)) {
+        seenJunc.add(nodeId);
+        juncIds.push(nodeId);
+      }
+    };
+
+    let intervalsLeft = Math.max(1, maxIntervals);
+
+    const walkTrackSpan = (
+      trackId: TrackId,
+      direction: Direction,
+      startS: number,
+      endS: number,
+    ): boolean => {
+      const trackSegs = this.segmentsByTrack.get(trackId) ?? [];
+      const ordered = direction === 1 ? trackSegs : [...trackSegs].reverse();
+      const sLo = Math.min(startS, endS);
+      const sHi = Math.max(startS, endS);
+      const sigs = (this.signalsByTrack.get(trackId) ?? []).filter((s) => s.direction === direction);
+
+      for (const seg of ordered) {
+        if (seg.sMax <= sLo + EPS || seg.sMin >= sHi - EPS) continue;
+        addSeg(seg.id);
+
+        // Check if a forward signal sits at the exit boundary of this segment (strictly before endS)
+        const boundaryS = direction === 1 ? seg.sMax : seg.sMin;
+        const hitsForwardSignal = sigs.some(
+          (sig) =>
+            sig.id !== skipStartSignalId &&
+            Math.abs(sig.s - boundaryS) <= EPS &&
+            (direction === 1 ? boundaryS < endS - EPS : boundaryS > endS + EPS),
+        );
+        if (hitsForwardSignal) {
+          intervalsLeft--;
+          if (intervalsLeft <= 0) return false;
+        }
+      }
+      return true;
+    };
+
+    if (route.kind === "same-track") {
+      walkTrackSpan(
+        route.segment.trackId,
+        route.segment.direction,
+        route.segment.startS,
+        route.segment.endS,
+      );
+      return { segmentIds: segIds, junctionNodeIds: juncIds };
+    }
+
+    if (
+      !walkTrackSpan(
+        route.headExit.trackId,
+        route.headExit.direction,
+        route.headExit.startS,
+        route.headExit.endS,
+      )
+    ) {
+      return { segmentIds: segIds, junctionNodeIds: juncIds };
+    }
+
+    for (const edge of route.graphEdges) {
+      if (edge.kind === "transition") {
+        addJunc(edge.mapNodeId);
+      } else if (edge.kind === "reversal") {
+        // Reversal marks a safe stop boundary
+        return { segmentIds: segIds, junctionNodeIds: juncIds };
+      } else if (edge.kind === "track") {
+        const track = physical.getTrack(edge.trackId)!;
+        const startS = edge.direction === 1 ? 0 : track.length;
+        const endS = edge.direction === 1 ? track.length : 0;
+        if (!walkTrackSpan(edge.trackId, edge.direction, startS, endS)) {
+          return { segmentIds: segIds, junctionNodeIds: juncIds };
+        }
+      }
+    }
+
+    walkTrackSpan(
+      route.tailApproach.trackId,
+      route.tailApproach.direction,
+      route.tailApproach.startS,
+      route.tailApproach.endS,
+    );
+    return { segmentIds: segIds, junctionNodeIds: juncIds };
+  }
+
+  getSegment(id: LogicalSegmentId): LogicalSegment | undefined {
+    return this.segments.get(id);
+  }
+
+  allSegments(): readonly LogicalSegment[] {
+    return [...this.segments.values()];
+  }
+
   getSegmentsForTrack(trackId: TrackId): readonly LogicalSegment[] {
     return this.segmentsByTrack.get(trackId) ?? [];
+  }
+
+  findOverlappingSegmentIds(trackId: TrackId, sMin: number, sMax: number): LogicalSegmentId[] {
+    const out: LogicalSegmentId[] = [];
+    for (const seg of this.segmentsByTrack.get(trackId) ?? []) {
+      if (seg.sMax > sMin + EPS && seg.sMin < sMax - EPS) {
+        out.push(seg.id);
+      }
+    }
+    return out;
+  }
+
+  toLogicalDebugSnapshot(
+    physical: PhysicalLayer,
+    occupancy: OccupancyIndex,
+    reservations: ReservationTable,
+    map: WorldMap,
+  ): LogicalDebugSnapshot {
+    const segments: LogicalSegmentDebugSnapshot[] = [];
+    for (const seg of this.segments.values()) {
+      const p0 = physical.getPoseAt(seg.trackId, seg.sMin, 1).position;
+      const pMid = physical.getPoseAt(seg.trackId, (seg.sMin + seg.sMax) / 2, 1).position;
+      const p1 = physical.getPoseAt(seg.trackId, seg.sMax, 1).position;
+      segments.push({
+        id: seg.id,
+        trackId: seg.trackId,
+        points: [p0, pMid, p1],
+        occupied: occupancy.isSpanOccupied(seg.trackId, seg.sMin, seg.sMax),
+        reservedBy: reservations.getSegmentOwner(seg.id),
+      });
+    }
+    const lockedJunctions: LockedJunctionDebugSnapshot[] = [];
+    for (const j of reservations.allLockedJunctions()) {
+      const node = map.getNode(j.nodeId);
+      if (node) {
+        lockedJunctions.push({ position: node.position, reservedBy: j.reservedBy });
+      }
+    }
+    return { segments, lockedJunctions };
   }
 
   allBlocks(): readonly SignalBlock[] {

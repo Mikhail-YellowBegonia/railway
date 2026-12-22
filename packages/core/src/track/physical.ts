@@ -115,7 +115,10 @@ export class PhysicalLayer {
     };
   }
 
-  toStaticSnapshot(signals: readonly import("../types.js").StaticSignalSnapshot[] = []): StaticWorldSnapshot {
+  toStaticSnapshot(
+    signals: readonly import("../types.js").StaticSignalSnapshot[] = [],
+    topologyDebug?: import("../types.js").TopologyDebugSnapshot,
+  ): StaticWorldSnapshot {
     return {
       revision: this.revision,
       tracks: this.allTracks().map((t) => ({
@@ -123,6 +126,7 @@ export class PhysicalLayer {
         points: t.points,
       })),
       signals,
+      ...(topologyDebug !== undefined ? { topologyDebug } : {}),
     };
   }
 }

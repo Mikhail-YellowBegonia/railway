@@ -6,15 +6,18 @@ import {
   type RouteTicket,
 } from "./dispatch/plan.js";
 import { TopologicalRouteSolver, type RouteSolver } from "./dispatch/solver.js";
-import { RouteConsumer } from "./motion/consumer.js";
+import { RouteConsumer, type SignalGateDecision } from "./motion/consumer.js";
+import { composeOverlays } from "./routing/logical.js";
 import type { RoutePlan } from "./routing/pathfinder.js";
 import { OccupancyIndex } from "./signal/occupancy.js";
+import { ReservationTable } from "./signal/reservation.js";
 import { SignalSystem } from "./signal/system.js";
-import type { WorldMap } from "./track/map.js";
+import type { MapNodeId, WorldMap } from "./track/map.js";
 import { PhysicalLayer } from "./track/physical.js";
 import { TopologyGraph } from "./track/topology.js";
 import type {
   CommandResult,
+  LogicalSegmentId,
   SimCommand,
   SimEvent,
   TicketId,
@@ -26,12 +29,13 @@ import {
   deriveAllConsists,
   deriveConsistForWagon,
   reverseConsist,
+  type ConsistView,
 } from "./wagon/consist.js";
 import { WagonRegistry, type CouplerPort } from "./wagon/registry.js";
 
 interface ActiveJob {
   readonly ticket: RouteTicket;
-  readonly route: RoutePlan;
+  route: RoutePlan;
   readonly consumer: RouteConsumer;
   readonly couplePort?: CouplerPort;
 }
@@ -43,6 +47,8 @@ export interface SimulationEngineOptions {
   readonly solver?: RouteSolver;
   readonly defaultSpeed?: number;
   readonly deadlockWindowTicks?: number;
+  /** Number of signal-bounded intervals to reserve ahead (default n = 1). */
+  readonly reservationIntervals?: number;
 }
 
 /**
@@ -55,7 +61,9 @@ export class SimulationEngine {
   private physical: PhysicalLayer;
   private topology: TopologyGraph;
   private signals: SignalSystem;
+  private readonly reservations = new ReservationTable();
   private readonly deadlockWindowTicks?: number;
+  private readonly reservationIntervals: number;
   private readonly resolver: NounResolver;
   private readonly solver: RouteSolver;
   private readonly defaultSpeed: number;
@@ -75,12 +83,13 @@ export class SimulationEngine {
     if (options.deadlockWindowTicks !== undefined) {
       this.deadlockWindowTicks = options.deadlockWindowTicks;
     }
+    this.reservationIntervals = Math.max(1, options.reservationIntervals ?? 1);
     this.signals = SignalSystem.buildFrom(
       this.map,
       this.physical,
       this.deadlockWindowTicks !== undefined ? { windowTicks: this.deadlockWindowTicks } : undefined,
     );
-    this.signals.update(OccupancyIndex.buildFrom(this.registry), false);
+    this.signals.update(OccupancyIndex.buildFrom(this.registry), false, this.reservations);
     this.resolver = options.resolver ?? identityNounResolver;
     this.solver = options.solver ?? new TopologicalRouteSolver();
     this.defaultSpeed = options.defaultSpeed ?? 15;
@@ -113,6 +122,10 @@ export class SimulationEngine {
     return this.signals;
   }
 
+  getReservations(): ReservationTable {
+    return this.reservations;
+  }
+
   dispatch(cmd: SimCommand): CommandResult {
     switch (cmd.type) {
       case "NOOP":
@@ -133,6 +146,7 @@ export class SimulationEngine {
         wagon.pendingAwake = null;
         const consist = deriveConsistForWagon(this.registry, wagon.id);
         this.activeJobs.delete(consist.key);
+        this.reservations.releaseConsist(consist.key);
         this.reportedErrors.delete(consist.key);
         return { ok: true };
       }
@@ -160,17 +174,16 @@ export class SimulationEngine {
     this._tickCount += 1;
     const events: SimEvent[] = [];
 
-    // Gate #1: Evaluate signal aspects & update O(1) deadlock stats before motion
-    this.signals.update(OccupancyIndex.buildFrom(this.registry), true);
+    const initialOccupancy = OccupancyIndex.buildFrom(this.registry);
+    this.signals.update(initialOccupancy, true, this.reservations);
     const signalOverlay = this.signals.createRoutingOverlay();
-    const signalStopCheck = (trackId: TrackId, dir: 1 | -1, fromS: number, toS: number) =>
-      this.signals.findBlockingSignalS(trackId, dir, fromS, toS);
 
     const consists = deriveAllConsists(this.registry);
     const liveKeys = new Set(consists.map((c) => c.key));
     for (const key of this.activeJobs.keys()) {
       if (!liveKeys.has(key)) {
         this.activeJobs.delete(key);
+        this.reservations.releaseConsist(key);
       }
     }
 
@@ -186,6 +199,7 @@ export class SimulationEngine {
       // Rule 6: At most 1 awake control car per consist; abort immediately on conflict.
       if (consist.hasAwakeConflict) {
         this.activeJobs.delete(consist.key);
+        this.reservations.releaseConsist(consist.key);
         const ids = consist.awakeControlCars.map((w) => w.id).join(", ");
         this.emitErrorOnce(
           consist.key,
@@ -207,9 +221,7 @@ export class SimulationEngine {
           this.resolver,
         );
 
-        if (intent.kind === "idle") {
-          continue;
-        }
+        if (intent.kind === "idle") continue;
 
         if (intent.kind === "conflict") {
           this.emitErrorOnce(consist.key, "CONSIST_CONFLICT", intent.reason, events);
@@ -225,6 +237,7 @@ export class SimulationEngine {
           const active = consist.activeControlCar!;
           active.awake = false;
           advancePlanCursor(active);
+          this.reservations.releaseConsist(consist.key);
           this.reportedErrors.delete(consist.key);
           events.push({
             time: this._simTime,
@@ -235,7 +248,6 @@ export class SimulationEngine {
         }
 
         if (intent.kind === "awake") {
-          // Rule 5: AWAKE arms a pending wake that takes effect on the subsequent DECOUPLE.
           const active = consist.activeControlCar!;
           active.pendingAwake = intent.target;
           advancePlanCursor(active);
@@ -247,6 +259,7 @@ export class SimulationEngine {
           const active = consist.activeControlCar!;
           reverseConsist(this.registry, consist.members[0]!.wagon.id);
           advancePlanCursor(active);
+          this.reservations.releaseConsist(consist.key);
           this.reportedErrors.delete(consist.key);
           events.push({
             time: this._simTime,
@@ -260,7 +273,6 @@ export class SimulationEngine {
           const active = consist.activeControlCar!;
           const { offset } = intent;
 
-          // Rule 3: offset is signed non-zero relative to active control car position
           if (!Number.isInteger(offset) || offset === 0) {
             this.emitErrorOnce(
               consist.key,
@@ -288,10 +300,10 @@ export class SimulationEngine {
           const leftWagon = consist.members[leftIdx]!.wagon;
           const rightWagon = consist.members[rightIdx]!.wagon;
           this.registry.decouple(leftWagon.id, rightWagon.id);
+          this.reservations.releaseConsist(consist.key);
           advancePlanCursor(active);
           this.reportedErrors.delete(consist.key);
 
-          // Rule 5: Apply armed AWAKE to the detached half in the SAME tick.
           const pendingAwake = active.pendingAwake;
           active.pendingAwake = null;
           if (pendingAwake !== null) {
@@ -345,11 +357,67 @@ export class SimulationEngine {
           continue;
         }
 
-        // Step 2: RouteTicket -> RoutePlan (with oneWay signal overlay)
-        const solved = this.solver.solve(intent.ticket, this.physical, this.topology, signalOverlay);
+        // Gate #2 Step 1 & 2: Try Current Reachability first, fall back to Theoretical Reachability
+        const liveOcc = OccupancyIndex.buildFrom(this.registry);
+        const currentOverlay = composeOverlays(
+          signalOverlay,
+          this.reservations.createCurrentReachabilityOverlay(
+            consist.key,
+            liveOcc,
+            this.signals,
+            this.map,
+          ),
+        );
+
+        let solved = this.solver.solve(intent.ticket, this.physical, this.topology, currentOverlay);
+        let reservedInitial = false;
+        if (solved.ok) {
+          const horizon = this.signals.sliceRouteHorizon(
+            solved.route,
+            this.physical,
+            this.map,
+            this.reservationIntervals,
+          );
+          if (
+            this.reservations.canReserve(
+              consist.key,
+              horizon.segmentIds,
+              horizon.junctionNodeIds,
+              liveOcc,
+              this.signals,
+            )
+          ) {
+            this.reservations.reserve(consist.key, horizon.segmentIds, horizon.junctionNodeIds);
+            reservedInitial = true;
+          }
+        }
+
         if (!solved.ok) {
-          this.emitErrorOnce(consist.key, solved.errorKind, solved.reason, events);
-          continue;
+          // Fallback to Theoretical Reachability (no occupancy/reservation)
+          solved = this.solver.solve(intent.ticket, this.physical, this.topology, signalOverlay);
+          if (!solved.ok) {
+            this.emitErrorOnce(consist.key, solved.errorKind, solved.reason, events);
+            continue;
+          }
+        } else if (!reservedInitial) {
+          // Route exists theoretically; reserve only the segments up to the first signal if free
+          const horizon = this.signals.sliceRouteHorizon(
+            solved.route,
+            this.physical,
+            this.map,
+            1,
+          );
+          if (
+            this.reservations.canReserve(
+              consist.key,
+              horizon.segmentIds,
+              horizon.junctionNodeIds,
+              liveOcc,
+              this.signals,
+            )
+          ) {
+            this.reservations.reserve(consist.key, horizon.segmentIds, horizon.junctionNodeIds);
+          }
         }
 
         this.reportedErrors.delete(consist.key);
@@ -366,21 +434,114 @@ export class SimulationEngine {
         this.activeJobs.set(consist.key, job);
       }
 
-      // Step 3: RoutePlan -> Motion consumption
+      // Step 3: RoutePlan -> Motion consumption with PBS signal gate
       const job = this.activeJobs.get(consist.key);
       if (!job) continue;
+
+      const signalGate = (
+        trackId: TrackId,
+        dir: 1 | -1,
+        fromS: number,
+        toS: number,
+      ): SignalGateDecision => {
+        const encounter = this.signals.findEncounteredSignal(trackId, dir, fromS, toS);
+        if (!encounter) return { action: "pass" };
+
+        const { signal, isForward } = encounter;
+        if (!isForward) {
+          // Back-impassable oneWay signal
+          return { action: "stop", stopS: signal.s };
+        }
+
+        const existingRes = this.reservations.getConsistReservation(consist.key);
+        if (existingRes?.grantedSignalIds.has(signal.id)) {
+          return { action: "pass" };
+        }
+
+        // Gate #2: At a forward signal, run Current Reachability -> slice n intervals -> reserve!
+        const liveOcc = OccupancyIndex.buildFrom(this.registry);
+        const currentOverlay = composeOverlays(
+          signalOverlay,
+          this.reservations.createCurrentReachabilityOverlay(
+            consist.key,
+            liveOcc,
+            this.signals,
+            this.map,
+          ),
+        );
+        const signalTicket: RouteTicket = {
+          ...job.ticket,
+          start: { trackId: signal.trackId, s: signal.s, direction: signal.direction },
+        };
+
+        const actual = this.solver.solve(signalTicket, this.physical, this.topology, currentOverlay);
+        if (actual.ok) {
+          const horizon = this.signals.sliceRouteHorizon(
+            actual.route,
+            this.physical,
+            this.map,
+            this.reservationIntervals,
+            signal.id,
+          );
+          if (
+            this.reservations.canReserve(
+              consist.key,
+              horizon.segmentIds,
+              horizon.junctionNodeIds,
+              liveOcc,
+              this.signals,
+            )
+          ) {
+            this.reservations.reserve(
+              consist.key,
+              horizon.segmentIds,
+              horizon.junctionNodeIds,
+              signal.id,
+            );
+            const alreadyAtSignal = Math.abs(signal.s - fromS) <= 1e-6;
+            const tracksChanged = !sameRouteTracks(job.route, actual.route);
+            if (tracksChanged) {
+              job.route = actual.route;
+              if (alreadyAtSignal) {
+                return { action: "reroute", route: actual.route };
+              }
+              // Advance precisely to signal.s first; next tick will seamlessly take the rerouted path
+              return { action: "stop", stopS: signal.s };
+            }
+            return { action: "pass" };
+          }
+        } else {
+          // Fallback: check Theoretical Reachability to distinguish temporary wait vs real ROUTE_ERROR
+          const theoretical = this.solver.solve(
+            signalTicket,
+            this.physical,
+            this.topology,
+            signalOverlay,
+          );
+          if (!theoretical.ok) {
+            this.emitErrorOnce(consist.key, theoretical.errorKind, theoretical.reason, events);
+          }
+        }
+
+        return { action: "stop", stopS: signal.s };
+      };
 
       const stepEvents = job.consumer.step(
         dt,
         this._simTime,
         this.registry,
         this.physical,
-        signalStopCheck,
+        signalGate,
       );
       events.push(...stepEvents);
 
+      // Progressive tail-release: immediately free segments & junctions cleared by the tail
+      const postConsist = deriveConsistForWagon(this.registry, job.ticket.anchorWagonId);
+      this.pruneClearedReservations(postConsist, job.consumer);
+
       if (job.consumer.status === "arrived") {
         this.activeJobs.delete(consist.key);
+        this.reservations.releaseConsist(consist.key);
         const controlWagon = this.registry.getWagon(job.ticket.controlWagonId);
 
         if (job.couplePort) {
@@ -388,8 +549,8 @@ export class SimulationEngine {
           const updatedConsist = deriveConsistForWagon(this.registry, job.ticket.anchorWagonId);
           const targetConsist = deriveConsistForWagon(this.registry, target.wagonId);
 
-          // Drop any active job on the target consist before merging
           this.activeJobs.delete(targetConsist.key);
+          this.reservations.releaseConsist(targetConsist.key);
           this.registry.couple(updatedConsist.leadingEnd, target);
 
           if (controlWagon) {
@@ -405,7 +566,6 @@ export class SimulationEngine {
             detail: `Consist ${updatedConsist.key} coupled to wagon ${target.wagonId} (${target.end})`,
           });
 
-          // Rule 6: Immediate non-fatal error if merged consist now has > 1 awake control car
           if (merged.hasAwakeConflict) {
             const ids = merged.awakeControlCars.map((w) => w.id).join(", ");
             this.emitErrorOnce(
@@ -420,16 +580,17 @@ export class SimulationEngine {
         }
       } else if (job.consumer.status === "blocked") {
         this.activeJobs.delete(consist.key);
+        this.reservations.releaseConsist(consist.key);
       }
     }
 
-    // Refresh aspects post-motion (without double-counting EWMA stats) so snapshots are up to date
-    this.signals.update(OccupancyIndex.buildFrom(this.registry), false);
+    this.signals.update(OccupancyIndex.buildFrom(this.registry), false, this.reservations);
     return events;
   }
 
   getSnapshot(): WorldSnapshot {
     this.syncMapIfNeeded();
+    const occupancy = OccupancyIndex.buildFrom(this.registry);
     const activeRoutes: Array<{
       readonly consistKey: string;
       readonly trackIds: readonly TrackId[];
@@ -445,7 +606,10 @@ export class SimulationEngine {
     }
 
     return {
-      staticWorld: this.physical.toStaticSnapshot(this.signals.toStaticSnapshots(this.physical)),
+      staticWorld: this.physical.toStaticSnapshot(
+        this.signals.toStaticSnapshots(this.physical),
+        this.topology.toDebugSnapshot(this.physical, this.map),
+      ),
       frame: {
         simTime: this._simTime,
         tickCount: this._tickCount,
@@ -453,8 +617,66 @@ export class SimulationEngine {
         wagons: buildWagonSnapshots(this.registry, this.physical),
         signals: this.signals.toFrameSnapshots(),
         activeRoutes,
+        logicalDebug: this.signals.toLogicalDebugSnapshot(
+          this.physical,
+          occupancy,
+          this.reservations,
+          this.map,
+        ),
       },
     };
+  }
+
+  private pruneClearedReservations(consist: ConsistView, consumer: RouteConsumer): void {
+    const keepSegments = new Set<LogicalSegmentId>();
+    const keepJunctions = new Set<MapNodeId>();
+
+    // Keep segments currently occupied by the consist body
+    for (const seg of consist.trail) {
+      const sMin = Math.min(seg.startS, seg.endS);
+      const sMax = Math.max(seg.startS, seg.endS);
+      for (const id of this.signals.findOverlappingSegmentIds(seg.trackId, sMin, sMax)) {
+        keepSegments.add(id);
+      }
+    }
+    // Keep junctions currently straddled by the consist body
+    for (let i = 1; i < consist.trail.length; i++) {
+      const prevTrack = this.physical.getTrack(consist.trail[i - 1]!.trackId);
+      const curTrack = this.physical.getTrack(consist.trail[i]!.trackId);
+      if (prevTrack && curTrack) {
+        const shared = findSharedNode(prevTrack.nodeA, prevTrack.nodeB, curTrack.nodeA, curTrack.nodeB);
+        if (shared !== null && this.map.getIncidentPorts(shared).length >= 3) {
+          keepJunctions.add(shared);
+        }
+      }
+    }
+
+    // Keep segments & junctions still ahead in the remaining route
+    const remSpans = consumer.remainingMoveSpans();
+    for (const span of remSpans) {
+      const sMin = Math.min(span.startS, span.endS);
+      const sMax = Math.max(span.startS, span.endS);
+      for (const id of this.signals.findOverlappingSegmentIds(span.trackId, sMin, sMax)) {
+        keepSegments.add(id);
+      }
+    }
+    for (let i = 0; i < remSpans.length; i++) {
+      const prevTrackId =
+        i === 0 ? consist.headPoint.trackId : remSpans[i - 1]!.trackId;
+      const curTrackId = remSpans[i]!.trackId;
+      if (prevTrackId !== curTrackId) {
+        const prevTrack = this.physical.getTrack(prevTrackId);
+        const curTrack = this.physical.getTrack(curTrackId);
+        if (prevTrack && curTrack) {
+          const shared = findSharedNode(prevTrack.nodeA, prevTrack.nodeB, curTrack.nodeA, curTrack.nodeB);
+          if (shared !== null && this.map.getIncidentPorts(shared).length >= 3) {
+            keepJunctions.add(shared);
+          }
+        }
+      }
+    }
+
+    this.reservations.retainOnly(consist.key, keepSegments, keepJunctions);
   }
 
   private syncMapIfNeeded(): void {
@@ -464,11 +686,12 @@ export class SimulationEngine {
     const prevScores = this.signals.exportScores();
     this.physical = PhysicalLayer.buildFrom(this.map);
     this.topology = TopologyGraph.buildFrom(this.map, this.physical);
+    this.reservations.clearAll();
     this.signals = SignalSystem.buildFrom(this.map, this.physical, {
       ...(this.deadlockWindowTicks !== undefined ? { windowTicks: this.deadlockWindowTicks } : {}),
       previousScores: prevScores,
     });
-    this.signals.update(OccupancyIndex.buildFrom(this.registry), false);
+    this.signals.update(OccupancyIndex.buildFrom(this.registry), false, this.reservations);
     for (const [key, job] of this.activeJobs.entries()) {
       if (job.ticket.topologyRevision !== this.topology.revision) {
         this.activeJobs.delete(key);
@@ -489,6 +712,27 @@ export class SimulationEngine {
     this.reportedErrors.set(consistKey, signature);
     events.push({ time: this._simTime, kind, detail });
   }
+}
+
+function findSharedNode(
+  a1: MapNodeId,
+  b1: MapNodeId,
+  a2: MapNodeId,
+  b2: MapNodeId,
+): MapNodeId | null {
+  if (a1 === a2 || a1 === b2) return a1;
+  if (b1 === a2 || b1 === b2) return b1;
+  return null;
+}
+
+function sameRouteTracks(a: RoutePlan, b: RoutePlan): boolean {
+  const ta = extractRouteTrackIds(a);
+  const tb = extractRouteTrackIds(b);
+  if (ta.length !== tb.length) return false;
+  for (let i = 0; i < ta.length; i++) {
+    if (ta[i] !== tb[i]) return false;
+  }
+  return true;
 }
 
 function extractRouteTrackIds(route: RoutePlan): TrackId[] {

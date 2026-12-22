@@ -54,10 +54,35 @@ export interface StaticSignalSnapshot {
   readonly oneWay: boolean;
 }
 
+export interface TopologyDebugSnapshot {
+  readonly trackArrows: readonly { readonly from: Vec3; readonly to: Vec3; readonly direction: Direction }[];
+  readonly junctionNodes: readonly Vec3[];
+  readonly reversalNodes: readonly Vec3[];
+}
+
 export interface StaticWorldSnapshot {
   readonly revision: number;
   readonly tracks: readonly StaticTrackSnapshot[];
   readonly signals: readonly StaticSignalSnapshot[];
+  readonly topologyDebug?: TopologyDebugSnapshot;
+}
+
+export interface LogicalSegmentDebugSnapshot {
+  readonly id: LogicalSegmentId;
+  readonly trackId: TrackId;
+  readonly points: readonly Vec3[];
+  readonly occupied: boolean;
+  readonly reservedBy: string | null;
+}
+
+export interface LockedJunctionDebugSnapshot {
+  readonly position: Vec3;
+  readonly reservedBy: string;
+}
+
+export interface LogicalDebugSnapshot {
+  readonly segments: readonly LogicalSegmentDebugSnapshot[];
+  readonly lockedJunctions: readonly LockedJunctionDebugSnapshot[];
 }
 
 export interface SignalFrameSnapshot {
@@ -86,6 +111,7 @@ export interface DynamicFrameSnapshot {
     readonly trackIds: readonly TrackId[];
     readonly status: string;
   }[];
+  readonly logicalDebug?: LogicalDebugSnapshot;
 }
 
 export interface WorldSnapshot {

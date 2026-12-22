@@ -12,6 +12,7 @@ export * from "./motion/consumer.js";
 export * from "./dispatch/plan.js";
 export * from "./dispatch/solver.js";
 export * from "./signal/occupancy.js";
+export * from "./signal/reservation.js";
 export * from "./signal/system.js";
 export * from "./engine.js";
 export * from "./scenarios/runaround.js";

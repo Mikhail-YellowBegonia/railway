@@ -13,6 +13,8 @@ const btnPlay = document.getElementById("btn-play") as HTMLButtonElement;
 const btnStep = document.getElementById("btn-step") as HTMLButtonElement;
 const btnReset = document.getElementById("btn-reset") as HTMLButtonElement;
 const btnView = document.getElementById("btn-view") as HTMLButtonElement;
+const btnTopo = document.getElementById("btn-topo") as HTMLButtonElement;
+const btnLogic = document.getElementById("btn-logic") as HTMLButtonElement;
 const btnScenario = document.getElementById("btn-scenario") as HTMLButtonElement;
 const statusEl = document.getElementById("status") as HTMLSpanElement;
 const eventListEl = document.getElementById("event-list") as HTMLDivElement;
@@ -22,6 +24,8 @@ type ScenarioKey = "runaround" | "signalled";
 const camera = new ViewportCamera();
 let scenarioKey: ScenarioKey = "runaround";
 let engine: SimulationEngine = createRunAroundDemo().engine;
+let showTopology = false;
+let showLogical = true;
 let speedMult = 1;
 let accumulator = 0;
 let lastFrameMs = performance.now();
@@ -84,10 +88,22 @@ function toggleView(): void {
   updateToolbar();
 }
 
+function toggleTopology(): void {
+  showTopology = !showTopology;
+  btnTopo.classList.toggle("active", showTopology);
+}
+
+function toggleLogical(): void {
+  showLogical = !showLogical;
+  btnLogic.classList.toggle("active", showLogical);
+}
+
 btnPlay.addEventListener("click", togglePause);
 btnStep.addEventListener("click", stepSingleTick);
 btnReset.addEventListener("click", resetDemo);
 btnView.addEventListener("click", toggleView);
+btnTopo.addEventListener("click", toggleTopology);
+btnLogic.addEventListener("click", toggleLogical);
 btnScenario.addEventListener("click", switchScenario);
 
 for (const btn of speedButtons) {
@@ -106,6 +122,10 @@ window.addEventListener("keydown", (e) => {
     stepSingleTick();
   } else if (e.key === "v" || e.key === "V") {
     toggleView();
+  } else if (e.key === "t" || e.key === "T") {
+    toggleTopology();
+  } else if (e.key === "l" || e.key === "L") {
+    toggleLogical();
   }
 });
 
@@ -162,7 +182,10 @@ function loop(nowMs: number): void {
   }
 
   const snap = engine.getSnapshot();
-  renderSnapshot(ctx, canvas.width, canvas.height, camera, snap);
+  renderSnapshot(ctx, canvas.width, canvas.height, camera, snap, {
+    showTopology,
+    showLogical,
+  });
   updateToolbar();
   requestAnimationFrame(loop);
 }

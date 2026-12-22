@@ -1,4 +1,4 @@
-import type { Direction, TopoEdgeId, TopoNodeId, TrackId } from "../types.js";
+import type { Direction, TopoEdgeId, TopoNodeId, TopologyDebugSnapshot, TrackId, Vec3 } from "../types.js";
 import type { MapNodeId, TrackEnd, TrackPort, WorldMap } from "./map.js";
 import type { PhysicalLayer } from "./physical.js";
 
@@ -245,6 +245,41 @@ export class TopologyGraph {
 
   allEdges(): readonly TopoEdge[] {
     return [...this.edges.values()];
+  }
+
+  toDebugSnapshot(physical: PhysicalLayer, map: WorldMap): TopologyDebugSnapshot {
+    const trackArrows: Array<{ readonly from: Vec3; readonly to: Vec3; readonly direction: Direction }> = [];
+    const reversalNodes: Vec3[] = [];
+    const seenReversal = new Set<MapNodeId>();
+
+    for (const edge of this.edges.values()) {
+      if (edge.kind === "track") {
+        const track = physical.getTrack(edge.trackId);
+        if (!track) continue;
+        const midS = track.length * 0.5;
+        const half = Math.min(8, track.length * 0.15);
+        const fromS = edge.direction === 1 ? midS - half : midS + half;
+        const toS = edge.direction === 1 ? midS + half : midS - half;
+        trackArrows.push({
+          from: physical.getPoseAt(edge.trackId, fromS, edge.direction).position,
+          to: physical.getPoseAt(edge.trackId, toS, edge.direction).position,
+          direction: edge.direction,
+        });
+      } else if (edge.kind === "reversal" && !seenReversal.has(edge.mapNodeId)) {
+        seenReversal.add(edge.mapNodeId);
+        const node = map.getNode(edge.mapNodeId);
+        if (node) reversalNodes.push(node.position);
+      }
+    }
+
+    const junctionNodes: Vec3[] = [];
+    for (const node of map.allNodes()) {
+      if (map.getIncidentPorts(node.id).length >= 3) {
+        junctionNodes.push(node.position);
+      }
+    }
+
+    return { trackArrows, junctionNodes, reversalNodes };
   }
 }
 
