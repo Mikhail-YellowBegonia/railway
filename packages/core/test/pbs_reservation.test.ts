@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  createThreeStationNetworkDemo,
   deriveConsistForWagon,
+  OccupancyIndex,
   SimulationEngine,
   vec3,
   WagonRegistry,
@@ -169,5 +171,62 @@ describe("Gate #2: PBS path reservation, junction locking & two-tier routing", (
 
     expect(deriveConsistForWagon(registry, wA.id).headPoint.s).toBeCloseTo(160, 4);
     expect(deriveConsistForWagon(registry, wB.id).headPoint.s).toBeCloseTo(160, 4);
+  });
+
+  it("stress-tests the 3-station single/double-track network with 3 shuttling locomotives (zero collisions, zero errors)", () => {
+    const demo = createThreeStationNetworkDemo();
+    const { engine, locoIds, tracks, signalIds } = demo;
+
+    const visitedA = new Set<number>();
+    const visitedC = new Set<number>();
+    let sawWaitingSignal = false;
+    let sawError = false;
+    let sawOverlap = false;
+
+    for (let step = 0; step < 500; step++) {
+      const events = engine.tick(0.25);
+      if (events.some((e) => e.kind.endsWith("ERROR") || e.kind === "CONSIST_CONFLICT")) {
+        sawError = true;
+      }
+
+      const snap = engine.getSnapshot();
+      if (snap.frame.activeRoutes.some((r) => r.status === "waiting-signal")) {
+        sawWaitingSignal = true;
+      }
+
+      // Verify zero physical overlap between any two locomotives on the same PhysicalTrack
+      const occ = OccupancyIndex.buildFrom(engine.registry);
+      for (const track of engine.getPhysical().allTracks()) {
+        const spans = occ.getOccupiedSpans(track.id);
+        for (let i = 0; i < spans.length; i++) {
+          for (let j = i + 1; j < spans.length; j++) {
+            const a = spans[i]!;
+            const b = spans[j]!;
+            if (a.consistKey !== b.consistKey && a.sMax > b.sMin + 1e-4 && a.sMin < b.sMax - 1e-4) {
+              sawOverlap = true;
+            }
+          }
+        }
+      }
+
+      for (const id of locoIds) {
+        const tid = deriveConsistForWagon(engine.registry, id).headPoint.trackId;
+        if (tid === tracks.a1 || tid === tracks.a2) visitedA.add(id);
+        if (tid === tracks.c1 || tid === tracks.c2) visitedC.add(id);
+      }
+    }
+
+    expect(sawError).toBe(false);
+    expect(sawOverlap).toBe(false);
+    expect(sawWaitingSignal).toBe(true);
+    // All 3 locomotives visited both West (A) and East (C) terminals
+    expect(visitedA.size).toBe(3);
+    expect(visitedC.size).toBe(3);
+    // Every signal has valid deadlock telemetry in [0, 1]
+    for (const sid of signalIds) {
+      const ratio = engine.getSignals().getOpenDutyRatio(sid);
+      expect(ratio).toBeGreaterThanOrEqual(0);
+      expect(ratio).toBeLessThanOrEqual(1);
+    }
   });
 });

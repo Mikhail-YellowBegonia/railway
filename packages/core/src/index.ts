@@ -17,3 +17,4 @@ export * from "./signal/system.js";
 export * from "./engine.js";
 export * from "./scenarios/runaround.js";
 export * from "./scenarios/signalled_loop.js";
+export * from "./scenarios/three_station_network.js";

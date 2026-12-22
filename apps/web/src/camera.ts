@@ -12,15 +12,15 @@ export class ViewportCamera {
   mode: ViewMode = "2D";
 
   // 2D orthographic state (world center + pixels per meter)
-  centerX = 110;
-  centerY = 10;
-  pixelsPerMeter = 2.4;
+  centerX = 40;
+  centerY = 0;
+  pixelsPerMeter = 1.6;
 
   // 3D orbit camera state
-  target: Vec3 = { x: 110, y: 10, z: 4 };
+  target: Vec3 = { x: 40, y: 0, z: 4 };
   yaw = -0.55;
   pitch = 0.52;
-  distance = 280;
+  distance = 420;
 
   project(p: Vec3, width: number, height: number): ScreenPoint {
     if (this.mode === "2D") {

@@ -1,4 +1,10 @@
-import { createRunAroundDemo, createSignalledLoopDemo, type SimEvent, type SimulationEngine } from "@railway/core";
+import {
+  createRunAroundDemo,
+  createSignalledLoopDemo,
+  createThreeStationNetworkDemo,
+  type SimEvent,
+  type SimulationEngine,
+} from "@railway/core";
 import { ViewportCamera } from "./camera.js";
 import { renderSnapshot } from "./renderer.js";
 
@@ -20,10 +26,17 @@ const statusEl = document.getElementById("status") as HTMLSpanElement;
 const eventListEl = document.getElementById("event-list") as HTMLDivElement;
 const speedButtons = [...document.querySelectorAll<HTMLButtonElement>(".speed-btn")];
 
-type ScenarioKey = "runaround" | "signalled";
+type ScenarioKey = "runaround" | "signalled" | "three-station";
+const SCENARIO_ORDER: readonly ScenarioKey[] = ["runaround", "signalled", "three-station"];
+const SCENARIO_LABELS: Record<ScenarioKey, string> = {
+  runaround: "Demo: Run-Around",
+  signalled: "Demo: Signalled Loop",
+  "three-station": "Demo: 3-Station Net",
+};
+
 const camera = new ViewportCamera();
-let scenarioKey: ScenarioKey = "runaround";
-let engine: SimulationEngine = createRunAroundDemo().engine;
+let scenarioKey: ScenarioKey = "three-station";
+let engine: SimulationEngine = createScenarioEngine(scenarioKey);
 let showTopology = false;
 let showLogical = true;
 let speedMult = 1;
@@ -32,7 +45,9 @@ let lastFrameMs = performance.now();
 const eventLog: SimEvent[] = [];
 
 function createScenarioEngine(key: ScenarioKey): SimulationEngine {
-  return key === "runaround" ? createRunAroundDemo().engine : createSignalledLoopDemo().engine;
+  if (key === "runaround") return createRunAroundDemo().engine;
+  if (key === "signalled") return createSignalledLoopDemo().engine;
+  return createThreeStationNetworkDemo().engine;
 }
 
 function appendEvents(events: readonly SimEvent[]): void {
@@ -50,7 +65,7 @@ function updateToolbar(): void {
   const paused = engine.paused;
   btnPlay.textContent = paused ? "Play [Space]" : "Pause [Space]";
   btnView.textContent = `View: ${camera.mode} [V]`;
-  btnScenario.textContent = scenarioKey === "runaround" ? "Demo: Run-Around" : "Demo: Signalled Loop";
+  btnScenario.textContent = SCENARIO_LABELS[scenarioKey];
   const snap = engine.getSnapshot();
   statusEl.textContent = `t=${snap.frame.simTime.toFixed(2)}s | tick=${snap.frame.tickCount} | ${(BASE_TPS * speedMult).toFixed(0)} TPS | wagons=${snap.frame.wagons.length} | sigs=${snap.frame.signals.length}`;
 }
@@ -79,7 +94,8 @@ function resetDemo(): void {
 }
 
 function switchScenario(): void {
-  scenarioKey = scenarioKey === "runaround" ? "signalled" : "runaround";
+  const idx = SCENARIO_ORDER.indexOf(scenarioKey);
+  scenarioKey = SCENARIO_ORDER[(idx + 1) % SCENARIO_ORDER.length]!;
   resetDemo();
 }
 
